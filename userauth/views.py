@@ -8,7 +8,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
-from django.core.mail import send_mail, EmailMultiAlternatives
+from django.core.mail import send_mail
 from django.conf import settings
 import uuid
 from datetime import datetime, timedelta
@@ -547,12 +547,16 @@ def send_password_reset_code(email, otp):
       <div style="height:1px;background:#e8edf1;margin:26px 0 18px"></div><p style="margin:0;color:#87949c;font-size:12px;line-height:1.7">If you didn’t request this change, you can safely ignore this email. Your password will stay the same.</p></td></tr>
       <tr><td style="padding:18px 34px;background:#f8fafb;color:#87949c;font-size:12px">MachMate · Built for better making</td></tr></table></td></tr></table></body></html>'''
     # Use the authenticated SMTP identity as sender; Gmail rejects unverified From aliases.
-    from_email = settings.EMAIL_HOST_USER
-    if not settings.EMAIL_HOST or not settings.EMAIL_HOST_USER or not settings.EMAIL_HOST_PASSWORD or not from_email:
-        raise RuntimeError("Email delivery is not configured on the server.")
-    message = EmailMultiAlternatives(subject, text, from_email, [email])
-    message.attach_alternative(html, "text/html")
-    message.send(fail_silently=False)
+    # Mirror SGI-CRM's working sender configuration and Django mail call.
+    from_email = getattr(settings, "DEFAULT_FROM_EMAIL", None) or "machmate.contact@gmail.com"
+    send_mail(
+        subject=subject,
+        message=text,
+        html_message=html,
+        from_email=from_email,
+        recipient_list=[email],
+        fail_silently=False,
+    )
 
 
 @api_view(["POST"])

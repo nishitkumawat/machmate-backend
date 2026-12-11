@@ -8,11 +8,12 @@ import os
 from dotenv import load_dotenv
 from datetime import timedelta
 
-# Load environment variables
-load_dotenv()
-
 # Base directory
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Match SGI-CRM: discover the nearest .env from this settings module and preserve
+# values already supplied by the process environment.
+load_dotenv()
 
 
 # =====================================================
