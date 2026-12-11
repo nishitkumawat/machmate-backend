@@ -329,6 +329,11 @@ MSG91_SENDER_ID = os.getenv("MSG91_SENDER_ID")
 
 MSG91_TEMPLATE_ID = os.getenv("MSG91_TEMPLATE_ID")
 
+NINZASMS_API_KEY = os.getenv("NINZASMS_API_KEY")
+NINZASMS_URL = os.getenv("NINZASMS_URL", "https://ninzasms.in.net/auth/send_sms")
+NINZASMS_SENDER_ID = os.getenv("NINZASMS_SENDER_ID")
+WHATSAPP_BOT_URL = os.getenv("WHATSAPP_BOT_URL", "http://localhost:3001/send")
+
 
 # =====================================================
 # REST FRAMEWORK

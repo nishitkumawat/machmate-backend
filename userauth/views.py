@@ -12,7 +12,7 @@ from django.core.mail import send_mail
 from django.conf import settings
 import uuid
 from datetime import datetime, timedelta
-from .models import EmailOTP
+from .models import EmailOTP, PhoneOTP
 from django.utils import timezone
 
 # ------------------------------
@@ -60,6 +60,14 @@ def register_view(request):
     if role not in ["buyer", "maker"]:
         return Response({"error": "Invalid role"}, status=400)
     try:
+        verified_phone = PhoneOTP.objects.filter(
+            phone=phone,
+            purpose=PhoneOTP.PURPOSE_SIGNUP,
+            verified_at__isnull=False,
+        ).first()
+        if not verified_phone or timezone.now() - verified_phone.verified_at > timedelta(minutes=30):
+            return Response({"error": "Verify your phone number before creating your account."}, status=400)
+
         with connection.cursor() as cursor:
             # Check if user exists
             cursor.execute("SELECT user_id FROM users WHERE email=%s OR phone=%s", [email, phone])
@@ -84,6 +92,7 @@ def register_view(request):
                 [name, email, phone, hashed_pw, role, referral_code, referred_by]
             )
             new_user_id = cursor.lastrowid
+            PhoneOTP.objects.filter(phone=phone, purpose=PhoneOTP.PURPOSE_SIGNUP).delete()
            
             # ------------------ Reward logic ------------------
             if referred_by:
@@ -118,7 +127,7 @@ def register_view(request):
             Regards,
             Team MachMate
             """
-            send_mail(subject, message, "noreply@machmate.in", [email], fail_silently=False)
+            send_mail(subject, message, "noreply@machmate.in", [email], fail_silently=True)
             
         return Response({"message": "User registered successfully", "role": role, "referral_code": referral_code}, status=201)
 
@@ -421,8 +430,6 @@ from rest_framework import status
 # ------------------------------
 # OTP Storages
 # ------------------------------
-otp_storage = {}          # Used for signup flow
-
 # ------------------------------
 # ------------------------------ Existing Signup OTP FLOW ------------------------------
 # ------------------------------
@@ -430,9 +437,9 @@ otp_storage = {}          # Used for signup flow
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def send_phone_otp(request):
-    phone = request.data.get("phone")
+    phone = normalize_indian_phone(request.data.get("phone"))
     if not phone:
-        return Response({"success": False, "message": "Phone is required"}, status=400)
+        return Response({"success": False, "message": "Enter a valid 10-digit phone number."}, status=400)
 
     try:
         with connection.cursor() as cursor:
@@ -440,29 +447,42 @@ def send_phone_otp(request):
             if cursor.fetchone():
                 return Response({"success": False, "message": "Phone number already exists"}, status=400)
 
-        otp = str(random.randint(100000, 999999))
-        otp_storage[phone] = otp
-        msg_response = send_sms_otp(phone, otp)
-        if msg_response.get("type") == "success":
-            return Response({"success": True, "message": "OTP sent successfully"}, status=200)
-        else:
-            return Response({"success": False, "message": "Failed to send OTP"}, status=500)
+        otp = f"{random.randint(0, 999999):06d}"
+        PhoneOTP.objects.update_or_create(
+            phone=phone,
+            purpose=PhoneOTP.PURPOSE_SIGNUP,
+            defaults={"otp": otp, "verified_at": None, "created_at": timezone.now()},
+        )
+        try:
+            send_whatsapp_otp(phone, otp)
+        except Exception:
+            PhoneOTP.objects.filter(phone=phone, purpose=PhoneOTP.PURPOSE_SIGNUP).delete()
+            raise
+        return Response({"success": True, "message": "Verification code sent to your WhatsApp."}, status=200)
 
-    except Exception as e:
-        return Response({"success": False, "message": str(e)}, status=500)
+    except Exception:
+        logger.exception("Could not send signup phone verification code")
+        return Response({"success": False, "message": "Could not send a WhatsApp code. Please try again or contact support."}, status=503)
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def verify_phone_otp(request):
-    phone = request.data.get("phone")
-    otp = request.data.get("otp")
+    phone = normalize_indian_phone(request.data.get("phone"))
+    otp = str(request.data.get("otp") or "").strip()
     if not phone or not otp:
         return Response({"success": False, "error": "Phone and OTP are required"}, status=400)
-
-    if phone in otp_storage and otp_storage[phone] == otp:
-        del otp_storage[phone]
-        return Response({"success": True, "message": "Phone verified successfully"}, status=200)
-    return Response({"success": False, "error": "Invalid OTP"}, status=400)
+    try:
+        record = PhoneOTP.objects.get(phone=phone, purpose=PhoneOTP.PURPOSE_SIGNUP)
+    except PhoneOTP.DoesNotExist:
+        return Response({"success": False, "message": "Request a new phone verification code."}, status=400)
+    if timezone.now() - record.created_at > timedelta(minutes=5):
+        record.delete()
+        return Response({"success": False, "message": "Code expired. Request a new one."}, status=400)
+    if record.otp != otp:
+        return Response({"success": False, "message": "Invalid code."}, status=400)
+    record.verified_at = timezone.now()
+    record.save(update_fields=["verified_at"])
+    return Response({"success": True, "message": "Phone number verified successfully."}, status=200)
 
 
 @api_view(["POST"])
@@ -479,8 +499,6 @@ def send_email_otp(request):
                 return Response({"success": False, "message": "Email already exists"}, status=400)
 
         otp = str(random.randint(100000, 999999))
-        otp_storage[email] = otp
-
         send_mail(
             'Your MachMate Verification Code',
             f'Your OTP for verification is: {otp}',
@@ -561,42 +579,51 @@ def send_password_reset_code(email, otp):
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
-def forgot_send_email_otp(request):
-    email = (request.data.get("email") or "").strip().lower()
-    if not email:
-        return Response({"success": False, "message": "Email is required"}, status=400)
+def forgot_send_phone_otp(request):
+    phone = normalize_indian_phone(request.data.get("phone"))
+    if not phone:
+        return Response({"success": False, "message": "Enter a valid 10-digit phone number."}, status=400)
     try:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT user_id FROM users WHERE LOWER(email)=%s", [email])
+            cursor.execute("SELECT user_id FROM users WHERE phone=%s", [phone])
             if not cursor.fetchone():
-                return Response({"success": False, "message": "Email does not exist"}, status=404)
+                return Response({"success": False, "message": "No account is linked to this phone number. If your account has no phone number, contact support to update it."}, status=404)
         otp = f"{random.randint(0, 999999):06d}"
-        # Deliver first so a failed SMTP attempt never leaves an unusable code behind.
-        send_password_reset_code(email, otp)
-        EmailOTP.objects.update_or_create(email=email, defaults={"otp": otp, "created_at": timezone.now()})
-        return Response({"success": True, "message": "OTP sent successfully"}, status=200)
-    except Exception as e:
-        logger.exception("Could not deliver password reset email")
-        return Response({"success": False, "message": "We couldn’t send the reset email right now. Please try again shortly or contact support."}, status=503)
+        PhoneOTP.objects.update_or_create(
+            phone=phone,
+            purpose=PhoneOTP.PURPOSE_PASSWORD_RESET,
+            defaults={"otp": otp, "verified_at": None, "created_at": timezone.now()},
+        )
+        try:
+            send_whatsapp_otp(phone, otp)
+        except Exception:
+            PhoneOTP.objects.filter(phone=phone, purpose=PhoneOTP.PURPOSE_PASSWORD_RESET).delete()
+            raise
+        return Response({"success": True, "message": "Password reset code sent to your WhatsApp."}, status=200)
+    except Exception:
+        logger.exception("Could not send password reset phone OTP")
+        return Response({"success": False, "message": "Could not send a WhatsApp code. Please try again or contact support."}, status=503)
+
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
-def forgot_verify_email_otp(request):
-    email = (request.data.get("email") or "").strip().lower()
+def forgot_verify_phone_otp(request):
+    phone = normalize_indian_phone(request.data.get("phone"))
     otp = str(request.data.get("otp") or "").strip()
-    if not email or not otp:
-        return Response({"success": False, "error": "Email and OTP are required"}, status=400)
+    if not phone or not otp:
+        return Response({"success": False, "message": "Phone number and code are required."}, status=400)
     try:
-        record = EmailOTP.objects.get(email=email)
-    except EmailOTP.DoesNotExist:
-        return Response({"success": False, "message": "OTP not found. Please request a new code."}, status=400)
+        record = PhoneOTP.objects.get(phone=phone, purpose=PhoneOTP.PURPOSE_PASSWORD_RESET)
+    except PhoneOTP.DoesNotExist:
+        return Response({"success": False, "message": "Request a new password reset code."}, status=400)
     if timezone.now() - record.created_at > timedelta(minutes=5):
         record.delete()
-        return Response({"success": False, "message": "OTP expired. Please request a new code."}, status=400)
-    if record.otp == otp:
-        # Keep the OTP until reset_password consumes it.
-        return Response({"success": True, "message": "Email verified successfully"}, status=200)
-    return Response({"success": False, "message": "Invalid OTP"}, status=400)
+        return Response({"success": False, "message": "Code expired. Request a new one."}, status=400)
+    if record.otp != otp:
+        return Response({"success": False, "message": "Invalid code."}, status=400)
+    record.verified_at = timezone.now()
+    record.save(update_fields=["verified_at"])
+    return Response({"success": True, "message": "Phone number verified successfully."}, status=200)
 
 
 from django.views.decorators.csrf import csrf_exempt
@@ -611,23 +638,24 @@ def reset_password(request):
     if request.method == "POST":
         try:
             data = json.loads(request.body)
-            email = data.get("email")
+            phone = normalize_indian_phone(data.get("phone"))
             otp = str(data.get("otp") or "").strip()
             new_password = data.get("new_password")
 
-            if not new_password or not email:
+            if not new_password or not phone:
                 return JsonResponse({"success": False, "message": "Missing fields"}, status=400)
 
-            email = email.strip().lower()
             try:
-                otp_record = EmailOTP.objects.get(email=email)
-            except EmailOTP.DoesNotExist:
+                otp_record = PhoneOTP.objects.get(phone=phone, purpose=PhoneOTP.PURPOSE_PASSWORD_RESET)
+            except PhoneOTP.DoesNotExist:
                 return JsonResponse({"success": False, "message": "Please request a current OTP first"}, status=400)
             if timezone.now() - otp_record.created_at > timedelta(minutes=5):
                 otp_record.delete()
                 return JsonResponse({"success": False, "message": "OTP expired. Please request a new code."}, status=400)
             if not otp or otp_record.otp != otp:
                 return JsonResponse({"success": False, "message": "Invalid OTP"}, status=400)
+            if not otp_record.verified_at:
+                return JsonResponse({"success": False, "message": "Verify your phone code before resetting your password."}, status=400)
 
             # ✅ password validation
             if len(new_password) < 8:
@@ -642,7 +670,7 @@ def reset_password(request):
 
             # ✅ update DB
             with connection.cursor() as cursor:
-                cursor.execute("UPDATE users SET password = %s WHERE LOWER(email) = %s", [hashed_password, email])
+                cursor.execute("UPDATE users SET password = %s WHERE phone = %s", [hashed_password, phone])
 
             subject = "Your MachMate Password Has Been Reset"
             message = f"""
@@ -656,8 +684,15 @@ def reset_password(request):
                 Stay secure,
                 Team MachMate
                 """
-            send_mail(subject, message, settings.EMAIL_HOST_USER or settings.DEFAULT_FROM_EMAIL, [email], fail_silently=True)
-            EmailOTP.objects.filter(email=email).delete()
+            user_email = None
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT email FROM users WHERE phone=%s", [phone])
+                row = cursor.fetchone()
+                if row:
+                    user_email = row[0]
+            if user_email:
+                send_mail(subject, message, settings.EMAIL_HOST_USER or settings.DEFAULT_FROM_EMAIL, [user_email], fail_silently=True)
+            PhoneOTP.objects.filter(phone=phone, purpose=PhoneOTP.PURPOSE_PASSWORD_RESET).delete()
         
             return JsonResponse({"success": True, "message": "Password reset successful"})
 
@@ -666,20 +701,63 @@ def reset_password(request):
 
     return JsonResponse({"success": False, "message": "Invalid request method"}, status=405)
 
-def send_sms_otp(phone, otp):
-    """
-    Send OTP via MSG91 V5 API
-    """
-    url = "https://api.msg91.com/api/v5/otp"
-    payload = {
-        "template_id": settings.MSG91_TEMPLATE_ID,  # Must be valid
-        "mobile": "91"+phone,                             # Include country code like "919104513411"
-        "otp": otp
-    }
+def normalize_indian_phone(value):
+    digits = re.sub(r"\D", "", str(value or ""))
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    return digits if re.fullmatch(r"\d{10}", digits) else None
+
+
+def send_whatsapp_otp(phone: str, otp: str):
+    """Send through NinzaSMS and also attempt the VPS WhatsApp bot."""
+    if not settings.NINZASMS_API_KEY or not settings.NINZASMS_SENDER_ID:
+        raise RuntimeError("NinzaSMS API key or sender ID is not configured.")
+
     headers = {
-        "authkey": settings.MSG91_AUTH_KEY,
-        "Content-Type": "application/json"
+        "authorization": settings.NINZASMS_API_KEY,
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "sender_id": settings.NINZASMS_SENDER_ID,
+        "variables_values": otp,
+        "numbers": phone,
     }
 
-    response = requests.post(url, json=payload, headers=headers)
-    return response.json()
+    ninza_result = None
+    try:
+        response = requests.post(
+            settings.NINZASMS_URL,
+            json=payload,
+            headers=headers,
+            timeout=10,
+        )
+        response.raise_for_status()
+        ninza_result = response.json()
+        logger.info("NinzaSMS accepted a phone OTP request")
+    except (requests.exceptions.RequestException, ValueError) as exc:
+        logger.warning("NinzaSMS phone OTP request failed: %s", exc)
+
+    # Attempt the VPS WhatsApp bot on both the primary success and failure paths.
+    whatsapp_result = send_wa_msg_via_vps(phone, otp)
+    if ninza_result is None and whatsapp_result is None:
+        raise RuntimeError("Neither NinzaSMS nor the VPS WhatsApp bot accepted the OTP.")
+    return {"ninzasms": ninza_result is not None, "vps_whatsapp": whatsapp_result is not None}
+
+
+def send_wa_msg_via_vps(phone: str, otp: str):
+    message = f"Your MachMate verification code is {otp}. It expires in 5 minutes. Do not share it with anyone."
+    payload = {"number": f"91{phone}", "message": message}
+    try:
+        response = requests.post(settings.WHATSAPP_BOT_URL, json=payload, timeout=10)
+        response.raise_for_status()
+        try:
+            result = response.json()
+        except ValueError:
+            result = {"accepted": True}
+        logger.info("VPS WhatsApp bot accepted a phone OTP request")
+        return result
+    except requests.exceptions.RequestException as exc:
+        logger.warning("VPS WhatsApp OTP request failed: %s", exc)
+        return None

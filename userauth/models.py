@@ -28,3 +28,23 @@ class EmailOTP(models.Model):
     email = models.EmailField(unique=True)
     otp = models.CharField(max_length=6)
     created_at = models.DateTimeField(auto_now=True)
+
+
+class PhoneOTP(models.Model):
+    PURPOSE_SIGNUP = "signup"
+    PURPOSE_PASSWORD_RESET = "password_reset"
+    PURPOSE_CHOICES = [
+        (PURPOSE_SIGNUP, "Signup"),
+        (PURPOSE_PASSWORD_RESET, "Password reset"),
+    ]
+
+    phone = models.CharField(max_length=10)
+    purpose = models.CharField(max_length=20, choices=PURPOSE_CHOICES)
+    otp = models.CharField(max_length=6)
+    created_at = models.DateTimeField(auto_now=True)
+    verified_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=("phone", "purpose"), name="unique_phone_otp_purpose")
+        ]
