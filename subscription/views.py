@@ -100,6 +100,12 @@ def create_payment(request):
         return JsonResponse({'error': 'User not authenticated'}, status=401)
     
     try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT role FROM users WHERE user_id = %s", [user_id])
+            role_row = cursor.fetchone()
+        if not role_row or role_row[0] != 'maker':
+            return JsonResponse({'error': 'Subscription plans are available to maker accounts only'}, status=403)
+
         data = json.loads(request.body)
         plan = data.get('plan')
         period = data.get('period')
@@ -147,7 +153,8 @@ def create_payment(request):
         return JsonResponse({
             'order_id': order['id'],
             'amount': order['amount'],
-            'currency': order['currency']
+            'currency': order['currency'],
+            'key_id': settings.RAZORPAY_KEY_ID
         })
         
     except json.JSONDecodeError:
@@ -166,6 +173,12 @@ def verify_payment(request):
         return JsonResponse({'error': 'User not authenticated'}, status=401)
     
     try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT role FROM users WHERE user_id = %s", [user_id])
+            role_row = cursor.fetchone()
+        if not role_row or role_row[0] != 'maker':
+            return JsonResponse({'error': 'Subscription plans are available to maker accounts only'}, status=403)
+
         data = json.loads(request.body)
         
         razorpay_order_id = data.get('razorpay_order_id')
@@ -176,6 +189,8 @@ def verify_payment(request):
         
         if not all([razorpay_order_id, razorpay_payment_id, razorpay_signature, plan, period]):
             return JsonResponse({'error': 'Missing required parameters'}, status=400)
+        if plan not in PRICES or period not in PRICES[plan]:
+            return JsonResponse({'error': 'Invalid plan or billing period'}, status=400)
 
         # Verify payment signature
         try:
@@ -195,16 +210,22 @@ def verify_payment(request):
             
             return JsonResponse({'success': False, 'error': 'Payment verification failed'}, status=400)
 
-        # Check if this order has already been processed
+        # Match the signed payment to the pending order created for this maker.
         with connection.cursor() as cursor:
             cursor.execute("""
-                SELECT status FROM subscription_transactions 
+                SELECT plan, amount, status FROM subscription_transactions
                 WHERE razorpay_order_id = %s AND user_id = %s
             """, [razorpay_order_id, user_id])
             transaction = cursor.fetchone()
-            
-            if transaction and transaction[0] == 'success':
-                return JsonResponse({'success': False, 'error': 'This payment has already been processed'}, status=400)
+
+        if not transaction:
+            return JsonResponse({'success': False, 'error': 'Payment order not found'}, status=404)
+        if transaction[0] != plan or float(transaction[1]) != PRICES[plan][period] / 100:
+            return JsonResponse({'success': False, 'error': 'Payment details do not match the order'}, status=400)
+        if transaction[2] == 'success':
+            return JsonResponse({'success': False, 'error': 'This payment has already been processed'}, status=400)
+        if transaction[2] != 'pending':
+            return JsonResponse({'success': False, 'error': 'This payment order is no longer pending'}, status=400)
 
         # Update transaction record
         with connection.cursor() as cursor:
@@ -359,13 +380,17 @@ def verify_payment(request):
 @csrf_exempt
 @require_http_methods(["POST"])
 def cancel_subscription(request):
-    """Cancel subscription (end of current period)"""
+    """Cancel the maker subscription immediately"""
     user_id = request.session.get("user_id")
     
     if not user_id:
         return JsonResponse({'error': 'User not authenticated'}, status=401)
 
     with connection.cursor() as cursor:
+        cursor.execute("SELECT role FROM users WHERE user_id = %s", [user_id])
+        role_row = cursor.fetchone()
+        if not role_row or role_row[0] != 'maker':
+            return JsonResponse({'error': 'Subscription plans are available to maker accounts only'}, status=403)
         cursor.execute("""
             UPDATE users
             SET plan = 'none', 

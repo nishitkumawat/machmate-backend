@@ -1,5 +1,6 @@
 import random
 import re
+import logging
 from django.db import connection
 from django.contrib.auth.hashers import make_password, check_password
 import requests
@@ -7,7 +8,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
-from django.core.mail import send_mail
+from django.core.mail import send_mail, EmailMultiAlternatives
 from django.conf import settings
 import uuid
 from datetime import datetime, timedelta
@@ -154,7 +155,8 @@ def login_view(request):
         # ✅ Session Handling
         request.session["user_id"] = user_id
         request.session["role"] = role
-        request.session.set_expiry(60 * 60 * 24 * 30 if remember_me else 0)
+        # Keep users signed in across browser restarts until they explicitly log out.
+        request.session.set_expiry(60 * 60 * 24 * 365 * 10)
 
     return Response({
         "message": "Login successful",
@@ -420,7 +422,6 @@ from rest_framework import status
 # OTP Storages
 # ------------------------------
 otp_storage = {}          # Used for signup flow
-forgot_otp_storage = {}   # Used for forgot password flow
 
 # ------------------------------
 # ------------------------------ Existing Signup OTP FLOW ------------------------------
@@ -524,88 +525,74 @@ def verify_email_otp(request):
 
 
 # ------------------------------
-# ------------------------------ Forgot Password OTP FLOW ------------------------------
+# Email only password reset flow
 # ------------------------------
 
-@api_view(["POST"])
-@permission_classes([AllowAny])
-def forgot_send_phone_otp(request):
-    phone = request.data.get("phone")
-    if not phone:
-        return Response({"success": False, "message": "Phone is required"}, status=400)
+logger = logging.getLogger(__name__)
 
-    try:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT user_id FROM users WHERE phone=%s", [phone])
-            if not cursor.fetchone():
-                return Response({"success": False, "message": "Phone number does not exist"}, status=404)
-
-        otp = str(random.randint(100000, 999999))
-        forgot_otp_storage[phone] = otp
-        
-        
-        msg_response = send_sms_otp(phone, otp)
-        if msg_response.get("type") == "success":
-            return Response({"success": True, "message": "OTP sent successfully"}, status=200)
-        else:
-            return Response({"success": False, "message": "Failed to send OTP"}, status=500)
-    except Exception as e:
-        return Response({"success": False, "message": str(e)}, status=500)
-
-@api_view(["POST"])
-@permission_classes([AllowAny])
-def forgot_verify_phone_otp(request):
-    phone = request.data.get("phone")
-    otp = request.data.get("otp")
-    if not phone or not otp:
-        return Response({"success": False, "error": "Phone and OTP are required"}, status=400)
-
-    if phone in forgot_otp_storage and forgot_otp_storage[phone] == otp:
-        del forgot_otp_storage[phone]
-        return Response({"success": True, "message": "Phone verified successfully"}, status=200)
-    return Response({"success": False, "error": "Invalid OTP"}, status=400)
+def send_password_reset_code(email, otp):
+    subject = "Your MachMate password reset code"
+    text = (
+        f"Your MachMate password reset code is {otp}.\n\n"
+        "This code expires in 5 minutes. If you did not request a password reset, "
+        "you can ignore this email."
+    )
+    html = f'''<!doctype html><html><body style="margin:0;background:#f3f6fa;font-family:Arial,sans-serif;color:#172a3a">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background:#f3f6fa;padding:32px 12px"><tr><td align="center">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;background:#fff;border-radius:16px;overflow:hidden;border:1px solid #e3eaf0">
+      <tr><td style="padding:28px 34px;background:#172d40;color:#fff"><div style="font-size:22px;font-weight:700;letter-spacing:-.5px">machmate<span style="color:#72a3ff">.</span></div><div style="margin-top:9px;color:#b9c8d2;font-size:12px;letter-spacing:2px">ACCOUNT SECURITY</div></td></tr>
+      <tr><td style="padding:34px"><div style="font-size:26px;line-height:1.25;font-weight:700">Let’s get you back to work.</div><p style="margin:14px 0 24px;color:#60717d;font-size:15px;line-height:1.7">Use the secure code below to reset your MachMate password.</p>
+      <div style="padding:19px 12px;background:#f1f6ff;border:1px solid #dbe8ff;border-radius:12px;text-align:center;color:#2366d8;font-size:34px;font-weight:700;letter-spacing:10px">{otp}</div>
+      <p style="margin:18px 0 0;color:#60717d;font-size:14px;line-height:1.7"><strong>This code expires in 5 minutes.</strong> For your security, never share it with anyone.</p>
+      <div style="height:1px;background:#e8edf1;margin:26px 0 18px"></div><p style="margin:0;color:#87949c;font-size:12px;line-height:1.7">If you didn’t request this change, you can safely ignore this email. Your password will stay the same.</p></td></tr>
+      <tr><td style="padding:18px 34px;background:#f8fafb;color:#87949c;font-size:12px">MachMate · Built for better making</td></tr></table></td></tr></table></body></html>'''
+    # Use the authenticated SMTP identity as sender; Gmail rejects unverified From aliases.
+    from_email = settings.EMAIL_HOST_USER
+    if not settings.EMAIL_HOST or not settings.EMAIL_HOST_USER or not settings.EMAIL_HOST_PASSWORD or not from_email:
+        raise RuntimeError("Email delivery is not configured on the server.")
+    message = EmailMultiAlternatives(subject, text, from_email, [email])
+    message.attach_alternative(html, "text/html")
+    message.send(fail_silently=False)
 
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def forgot_send_email_otp(request):
-    email = request.data.get("email")
+    email = (request.data.get("email") or "").strip().lower()
     if not email:
         return Response({"success": False, "message": "Email is required"}, status=400)
-
     try:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT user_id FROM users WHERE email=%s", [email])
+            cursor.execute("SELECT user_id FROM users WHERE LOWER(email)=%s", [email])
             if not cursor.fetchone():
                 return Response({"success": False, "message": "Email does not exist"}, status=404)
-
-        otp = str(random.randint(100000, 999999))
-        forgot_otp_storage[email] = otp
-
-        send_mail(
-            'Your MachMate Verification Code',
-            f'Your OTP for password reset is: {otp}',
-            'noreply@machmate.in',
-            [email],
-            fail_silently=False,
-        )
-
+        otp = f"{random.randint(0, 999999):06d}"
+        # Deliver first so a failed SMTP attempt never leaves an unusable code behind.
+        send_password_reset_code(email, otp)
+        EmailOTP.objects.update_or_create(email=email, defaults={"otp": otp, "created_at": timezone.now()})
         return Response({"success": True, "message": "OTP sent successfully"}, status=200)
     except Exception as e:
-        return Response({"success": False, "message": str(e)}, status=500)
+        logger.exception("Could not deliver password reset email")
+        return Response({"success": False, "message": "We couldn’t send the reset email right now. Please try again shortly or contact support."}, status=503)
 
 @api_view(["POST"])
 @permission_classes([AllowAny])
 def forgot_verify_email_otp(request):
-    email = request.data.get("email")
-    otp = request.data.get("otp")
+    email = (request.data.get("email") or "").strip().lower()
+    otp = str(request.data.get("otp") or "").strip()
     if not email or not otp:
         return Response({"success": False, "error": "Email and OTP are required"}, status=400)
-
-    if email in forgot_otp_storage and forgot_otp_storage[email] == otp:
-        del forgot_otp_storage[email]
+    try:
+        record = EmailOTP.objects.get(email=email)
+    except EmailOTP.DoesNotExist:
+        return Response({"success": False, "message": "OTP not found. Please request a new code."}, status=400)
+    if timezone.now() - record.created_at > timedelta(minutes=5):
+        record.delete()
+        return Response({"success": False, "message": "OTP expired. Please request a new code."}, status=400)
+    if record.otp == otp:
+        # Keep the OTP until reset_password consumes it.
         return Response({"success": True, "message": "Email verified successfully"}, status=200)
-    return Response({"success": False, "error": "Invalid OTP"}, status=400)
+    return Response({"success": False, "message": "Invalid OTP"}, status=400)
 
 
 from django.views.decorators.csrf import csrf_exempt
@@ -621,12 +608,22 @@ def reset_password(request):
         try:
             data = json.loads(request.body)
             email = data.get("email")
-            phone = data.get("phone")
+            otp = str(data.get("otp") or "").strip()
             new_password = data.get("new_password")
 
-            # ✅ must send either email or phone
-            if not new_password or (not email and not phone):
+            if not new_password or not email:
                 return JsonResponse({"success": False, "message": "Missing fields"}, status=400)
+
+            email = email.strip().lower()
+            try:
+                otp_record = EmailOTP.objects.get(email=email)
+            except EmailOTP.DoesNotExist:
+                return JsonResponse({"success": False, "message": "Please request a current OTP first"}, status=400)
+            if timezone.now() - otp_record.created_at > timedelta(minutes=5):
+                otp_record.delete()
+                return JsonResponse({"success": False, "message": "OTP expired. Please request a new code."}, status=400)
+            if not otp or otp_record.otp != otp:
+                return JsonResponse({"success": False, "message": "Invalid OTP"}, status=400)
 
             # ✅ password validation
             if len(new_password) < 8:
@@ -641,10 +638,7 @@ def reset_password(request):
 
             # ✅ update DB
             with connection.cursor() as cursor:
-                if email:
-                    cursor.execute("UPDATE users SET password = %s WHERE email = %s", [hashed_password, email])
-                else:
-                    cursor.execute("UPDATE users SET password = %s WHERE phone = %s", [hashed_password, phone])
+                cursor.execute("UPDATE users SET password = %s WHERE LOWER(email) = %s", [hashed_password, email])
 
             subject = "Your MachMate Password Has Been Reset"
             message = f"""
@@ -658,7 +652,8 @@ def reset_password(request):
                 Stay secure,
                 Team MachMate
                 """
-            send_mail(subject, message, "noreply@machmate.in", [email], fail_silently=False)    
+            send_mail(subject, message, settings.EMAIL_HOST_USER or settings.DEFAULT_FROM_EMAIL, [email], fail_silently=True)
+            EmailOTP.objects.filter(email=email).delete()
         
             return JsonResponse({"success": True, "message": "Password reset successful"})
 
