@@ -60,7 +60,9 @@ def get_projects(request):
 
 @csrf_exempt
 def create_project(request):
-    if request.method == "POST":
+    if request.method != "POST":
+        return JsonResponse({"error": "Method not allowed"}, status=405)
+    try:
         user_id = request.session.get("user_id")
         if not user_id:
             return JsonResponse({"error": "Unauthorized"}, status=401)
@@ -74,15 +76,29 @@ def create_project(request):
         state = request.POST.get("state")
         city = request.POST.get("city")
 
+        if not all([name, description, maxPrice, estimatedDate, address, state, city]):
+            return JsonResponse({"error": "Please complete all required project details."}, status=400)
+        try:
+            maxPrice = float(maxPrice)
+            if maxPrice <= 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            return JsonResponse({"error": "Budget must be a number greater than zero."}, status=400)
+
         # Handle PDF upload if provided
         pdf_file = request.FILES.get("pdf")
         pdf_url = ""
         if pdf_file:
-            result = cloudinary.uploader.upload(
-                pdf_file,
-                resource_type="raw"  # Required for PDF/other non-image files
-            )
-            pdf_url = result.get("secure_url", "")
+            if pdf_file.size > 10 * 1024 * 1024:
+                return JsonResponse({"error": "The drawing must be 10 MB or smaller."}, status=400)
+            if pdf_file.content_type != "application/pdf":
+                return JsonResponse({"error": "Please upload a PDF drawing."}, status=400)
+            try:
+                result = cloudinary.uploader.upload(pdf_file, resource_type="raw")
+                pdf_url = result.get("secure_url", "")
+            except Exception as e:
+                print("Project drawing upload failed:", e)
+                return JsonResponse({"error": "The drawing could not be uploaded. Please try again."}, status=502)
 
         query = """
             INSERT INTO listed_work
@@ -107,8 +123,15 @@ def create_project(request):
 — Team MachMate
         """
         execute_query(query, [user_id, name, description, maxPrice, estimatedDate, address, state, city, pdf_url])
-        notify_vendors_bulk(whatsapp_msg)
+        try:
+            notify_vendors_bulk(whatsapp_msg)
+        except Exception as e:
+            # Project creation must succeed even when the optional notification queue is unavailable.
+            print("Could not queue project notifications:", e)
         return JsonResponse({"message": "Project created", "pdf_url": pdf_url}, status=201)
+    except Exception as e:
+        print("Error in create_project:", e)
+        return JsonResponse({"error": "Could not create the project. Please try again."}, status=500)
 
 def notify_vendors_bulk(base_message):
     vendors = fetch_all("SELECT phone, name FROM users WHERE role='maker'")
@@ -414,7 +437,11 @@ Regards,
 Team MachMate
             """
 
-        send_mail(subject, message, "machmate.contact@gmail.com", [maker_email], fail_silently=False)
+        try:
+            if maker_email:
+                send_mail(subject, message, "machmate.contact@gmail.com", [maker_email], fail_silently=False)
+        except Exception as e:
+            print("Could not send quotation accepted email:", e)
         
         # To Machine Maker
         url = "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/"
@@ -468,7 +495,10 @@ Team MachMate
             }
         }
 
-        response = requests.post(url, json=payload, headers=headers)
+        try:
+            requests.post(url, json=payload, headers=headers, timeout=10)
+        except requests.RequestException as e:
+            print("Could not send maker quotation WhatsApp notification:", e)
         
         # TO Buyer
         url = "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/"
@@ -518,7 +548,10 @@ Team MachMate
             }
         }
 
-        response = requests.post(url, json=payload, headers=headers)
+        try:
+            requests.post(url, json=payload, headers=headers, timeout=10)
+        except requests.RequestException as e:
+            print("Could not send buyer quotation WhatsApp notification:", e)
         return JsonResponse({"message": "Quotation accepted, project marked as completed"}, status=200)
 
     except Exception as e:
@@ -534,12 +567,19 @@ from rest_framework.decorators import api_view
 
 @api_view(["POST"])
 def upload_pdf(request):
-    file = request.FILES['file']  # Get file from frontend
-    result = cloudinary.uploader.upload(
-        file,
-        resource_type="raw"  # Needed for PDFs
-    )
-    return Response({"url": result["secure_url"]})
+    file = request.FILES.get("file")
+    if not file:
+        return Response({"error": "Choose a PDF file to upload."}, status=400)
+    if file.size > 10 * 1024 * 1024:
+        return Response({"error": "The PDF must be 10 MB or smaller."}, status=400)
+    if file.content_type != "application/pdf":
+        return Response({"error": "Only PDF files can be uploaded."}, status=400)
+    try:
+        result = cloudinary.uploader.upload(file, resource_type="raw")
+        return Response({"url": result["secure_url"]})
+    except Exception as e:
+        print("PDF upload failed:", e)
+        return Response({"error": "The PDF could not be uploaded. Please try again."}, status=502)
 
 @csrf_exempt
 @require_http_methods(["DELETE"])

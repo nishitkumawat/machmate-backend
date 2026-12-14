@@ -148,10 +148,10 @@ def maker_open_projects(request):
                 lw.created_at,
                 (SELECT COUNT(*) FROM quotation WHERE work_id = lw.work_id) AS quotation_count
             FROM listed_work lw
-            WHERE lw.status = 'active'
+            WHERE LOWER(COALESCE(lw.status, 'active')) = 'active'
             AND lw.work_id NOT IN (
                 SELECT work_id FROM quotation WHERE maker_id = %s
-            );
+            )
 
         """
         params = [user_id]
@@ -253,6 +253,10 @@ def create_quotation(request, project_id):
         # Upload PDF if provided
         pdf_url = ""
         if pdf_file:
+            if pdf_file.size > 10 * 1024 * 1024:
+                return JsonResponse({"error": "The quotation PDF must be 10 MB or smaller."}, status=400)
+            if pdf_file.content_type != "application/pdf":
+                return JsonResponse({"error": "Please upload a PDF quotation."}, status=400)
             try:
                 result = cloudinary.uploader.upload(pdf_file, resource_type="raw")
                 pdf_url = result.get("secure_url", "")
