@@ -4,13 +4,13 @@ import cloudinary.uploader  # type: ignore
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
-from django.db import connection
+from django.db import connection, transaction
 from django.conf import settings
 from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 
 
 # Helpers
@@ -23,8 +23,20 @@ def fetch_all(query, params=()):
 def execute_query(query, params=()):
     with connection.cursor() as cursor:
         cursor.execute(query, params)
-        connection.commit()
         return cursor.lastrowid
+
+
+def maker_can_view_buyer_details(user_id):
+    """Only active Pro and Premium makers can see buyer contact details."""
+    rows = fetch_all(
+        "SELECT LOWER(COALESCE(plan, '')) AS plan, subscription_end_date FROM users WHERE user_id = %s AND role = 'maker'",
+        [user_id],
+    )
+    if not rows:
+        return False
+    plan = rows[0]["plan"]
+    end_date = rows[0]["subscription_end_date"]
+    return plan in {"pro", "premium"} and end_date is not None and end_date >= date.today()
 
 # ----------------------------
 # Maker Company Details
@@ -129,10 +141,13 @@ def maker_open_projects(request):
         user_id = request.session.get("user_id")
         if not user_id:
             return JsonResponse({"error": "Unauthorized"}, status=401)
+        if not fetch_all("SELECT user_id FROM users WHERE user_id = %s AND role = 'maker'", [user_id]):
+            return JsonResponse({"error": "Only maker accounts can browse opportunities."}, status=403)
 
         search_query = request.GET.get('search', '')
         price_filter = request.GET.get('price', '')
         date_filter = request.GET.get('date', '')
+        can_view_buyer_details = maker_can_view_buyer_details(user_id)
 
         base_query = """
                         SELECT 
@@ -146,8 +161,12 @@ def maker_open_projects(request):
                 lw.city, 
                 lw.pdf_report AS pdfUrl,
                 lw.created_at,
+                buyer.name AS buyer_name,
+                buyer.email AS buyer_email,
+                buyer.phone AS buyer_phone,
                 (SELECT COUNT(*) FROM quotation WHERE work_id = lw.work_id) AS quotation_count
             FROM listed_work lw
+            JOIN users buyer ON buyer.user_id = lw.user_id
             WHERE LOWER(COALESCE(lw.status, 'active')) = 'active'
             AND lw.work_id NOT IN (
                 SELECT work_id FROM quotation WHERE maker_id = %s
@@ -173,27 +192,21 @@ def maker_open_projects(request):
 
         projects = fetch_all(base_query, params)
 
-        # 🔑 attach quotations for each project
         for project in projects:
-            quotation_query = """
-               SELECT 
-                    q.quotation_id,
-                    q.work_id,
-                    q.maker_id,
-                    q.description,
-                    q.pdf_quotation,
-                    q.price,
-                    q.estimated_date,
-                    q.status,
-                    q.created_at,
-                    u.name AS vendorName
-                FROM quotation q
-                LEFT JOIN users u ON q.maker_id = u.user_id
-                WHERE q.work_id = %s;
-
-            """
-            quotations = fetch_all(quotation_query, [project["id"]])
-            project["quotations"] = quotations
+            project["can_view_owner_details"] = can_view_buyer_details
+            if can_view_buyer_details:
+                project["owner_details"] = {
+                    "name": project.pop("buyer_name", None),
+                    "email": project.pop("buyer_email", None),
+                    "phone": project.pop("buyer_phone", None),
+                    "address": project.get("address"),
+                    "city": project.get("city"),
+                    "state": project.get("state"),
+                }
+            else:
+                project.pop("buyer_name", None)
+                project.pop("buyer_email", None)
+                project.pop("buyer_phone", None)
 
         return JsonResponse(projects, safe=False)
 
@@ -208,6 +221,8 @@ def create_quotation(request, project_id):
         user_id = request.session.get("user_id")
         if not user_id:
             return JsonResponse({"error": "Unauthorized"}, status=401)
+        if not fetch_all("SELECT user_id FROM users WHERE user_id = %s AND role = 'maker'", [user_id]):
+            return JsonResponse({"error": "Only maker accounts can submit quotations."}, status=403)
 
         # Default values
         amount = description = completion_date = None
@@ -238,9 +253,12 @@ def create_quotation(request, project_id):
             return JsonResponse({"error": "Amount must be a number"}, status=400)
 
         # Check if project exists
-        project = fetch_all("SELECT work_id FROM listed_work WHERE work_id = %s", [project_id])
+        project = fetch_all(
+            "SELECT work_id FROM listed_work WHERE work_id = %s AND LOWER(COALESCE(status, 'active')) = 'active'",
+            [project_id],
+        )
         if not project:
-            return JsonResponse({"error": "Project not found"}, status=404)
+            return JsonResponse({"error": "This project is no longer open for quotations."}, status=409)
 
         # Check duplicate quotation
         existing = fetch_all(
@@ -305,6 +323,8 @@ def maker_quotations(request):
     lw.description as project_description,
     lw.estimated_price as project_budget,
     u.name as buyer_name,
+    u.email as buyer_email,
+    u.phone as buyer_phone,
     q.pdf_quotation,
     lw.pdf_report, 
     q.description 
@@ -315,6 +335,13 @@ WHERE q.maker_id = %s
 ORDER BY q.created_at DESC
         """
         quotations = fetch_all(query, [user_id])
+        can_view_buyer_details = maker_can_view_buyer_details(user_id)
+        for quotation in quotations:
+            quotation["can_view_buyer_details"] = can_view_buyer_details
+            if not can_view_buyer_details:
+                quotation["buyer_name"] = "Private buyer"
+                quotation["buyer_email"] = None
+                quotation["buyer_phone"] = None
         return JsonResponse(quotations, safe=False)
 
     except Exception as e:
@@ -653,15 +680,15 @@ def product_details(request, product_id):
             "pdf_report": product_data["pdf_report"],
             "city": product_data["city"],
             "state": product_data["state"],
-            "uploaded_by_name": product_data["uploaded_by_name"],
+            "uploaded_by_name": product_data["uploaded_by_name"] if user_id and maker_can_view_buyer_details(user_id) else "Private buyer",
             "is_premium_user": uploader_is_premium, # Kept for backward compatibility if frontend uses it
             "quotations": quotations,
             "user_quotation": user_quotation,
             "viewer_plan": viewer_plan # Helpful for frontend debugging
         }
         
-        # Add Work Seeker Details IF Viewer is Premium
-        if viewer_plan == "premium":
+        # Add Work Seeker Details only for active Pro and Premium makers.
+        if user_id and maker_can_view_buyer_details(user_id):
             response_data["work_seeker_details"] = {
                 "display_name": product_data["uploaded_by_name"],
                 "company_name": product_data["company_name"],
@@ -687,7 +714,7 @@ def product_details(request, product_id):
         return JsonResponse({"error": f"Server error: {str(e)}"}, status=500)
 
 @csrf_exempt
-@require_http_methods(["DELETE"])
+@require_http_methods(["DELETE", "PATCH"])
 def delete_quotation(request, quotation_id):
     try:
         user_id = request.session.get("user_id")
@@ -696,13 +723,46 @@ def delete_quotation(request, quotation_id):
 
         # Check if quotation exists and belongs to user
         quotation_query = """
-            SELECT quotation_id FROM quotation 
+            SELECT quotation_id, work_id, status FROM quotation 
             WHERE quotation_id = %s AND maker_id = %s
         """
         quotation_result = fetch_all(quotation_query, [quotation_id, user_id])
         
         if not quotation_result:
             return JsonResponse({"error": "Quotation not found or access denied"}, status=404)
+
+        current_status = (quotation_result[0]["status"] or "pending").lower()
+        if request.method == "PATCH":
+            try:
+                data = json.loads(request.body or b"{}")
+                price = float(data.get("amount"))
+                description = str(data.get("description", "")).strip()
+                estimated_date = data.get("completionDate")
+                if price <= 0 or not description or not estimated_date:
+                    raise ValueError
+            except (json.JSONDecodeError, TypeError, ValueError):
+                return JsonResponse({"error": "Enter a valid price, completion date and proposal."}, status=400)
+            with transaction.atomic():
+                locked_project = fetch_all(
+                    "SELECT LOWER(COALESCE(status, 'active')) AS status FROM listed_work WHERE work_id = %s FOR UPDATE",
+                    [quotation_result[0]["work_id"]],
+                )
+                locked_quote = fetch_all(
+                    "SELECT status FROM quotation WHERE quotation_id = %s AND maker_id = %s FOR UPDATE",
+                    [quotation_id, user_id],
+                )
+                if not locked_project or locked_project[0]["status"] != "active":
+                    return JsonResponse({"error": "This project is no longer open for negotiation."}, status=409)
+                if not locked_quote or (locked_quote[0]["status"] or "pending").lower() != "negotiation_requested":
+                    return JsonResponse({"error": "A revised offer can only be sent after the buyer requests negotiation."}, status=409)
+                execute_query(
+                    "UPDATE quotation SET price=%s, description=%s, estimated_date=%s, status='counter_offer' WHERE quotation_id=%s AND maker_id=%s",
+                    [price, description, estimated_date, quotation_id, user_id],
+                )
+            return JsonResponse({"message": "Revised quotation sent to the buyer.", "status": "counter_offer"})
+
+        if current_status != "pending":
+            return JsonResponse({"error": "Only a pending quotation can be deleted. Keep this quotation's history in your workspace."}, status=409)
 
         # Delete quotation
         delete_query = "DELETE FROM quotation WHERE quotation_id = %s AND maker_id = %s"

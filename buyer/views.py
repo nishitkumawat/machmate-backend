@@ -1,7 +1,7 @@
 from datetime import timezone
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-from django.db import connection
+from django.db import connection, transaction
 import json
 from django.views.decorators.http import require_http_methods
 from django.core.mail import send_mail
@@ -27,7 +27,6 @@ def fetch_all(query, params=()):
 def execute_query(query, params=()):
     with connection.cursor() as cursor:
         cursor.execute(query, params)
-        connection.commit()
         return cursor.lastrowid
 
 def get_projects(request):
@@ -267,7 +266,7 @@ def get_project_quotations(request, project_id):
         # Ensure project belongs to logged-in user
         query = "SELECT user_id FROM listed_work WHERE work_id = %s"
         result = fetch_all(query, [project_id])
-        if not result or result[0]['user_id'] != user_id:
+        if not result or str(result[0]['user_id']) != str(user_id):
             return JsonResponse({"error": "Not authorized"}, status=403)
 
         # Fetch quotations with maker details
@@ -302,6 +301,59 @@ def get_project_quotations(request, project_id):
         return JsonResponse({"error": str(e)}, status=500)
 
 
+@csrf_exempt
+@require_http_methods(["POST"])
+def quotation_action(request, quotation_id):
+    """Buyer actions for an open quotation: request negotiation or reject it."""
+    try:
+        user_id = request.session.get("user_id")
+        if not user_id:
+            return JsonResponse({"error": "Unauthorized"}, status=401)
+        try:
+            action = json.loads(request.body or b"{}").get("action")
+        except (json.JSONDecodeError, AttributeError):
+            return JsonResponse({"error": "Invalid request body."}, status=400)
+        if action not in {"negotiate", "reject"}:
+            return JsonResponse({"error": "Choose negotiate or reject."}, status=400)
+
+        rows = fetch_all(
+            "SELECT q.work_id, lw.user_id FROM quotation q JOIN listed_work lw ON lw.work_id = q.work_id WHERE q.quotation_id = %s",
+            [quotation_id],
+        )
+        if not rows:
+            return JsonResponse({"error": "Quotation not found."}, status=404)
+        if str(rows[0]["user_id"]) != str(user_id):
+            return JsonResponse({"error": "You cannot update a quotation for another buyer's project."}, status=403)
+        work_id = rows[0]["work_id"]
+        with transaction.atomic():
+            locked_project = fetch_all(
+                "SELECT LOWER(COALESCE(status, 'active')) AS status FROM listed_work WHERE work_id = %s AND user_id = %s FOR UPDATE",
+                [work_id, user_id],
+            )
+            if not locked_project or locked_project[0]["status"] != "active":
+                return JsonResponse({"error": "This project is no longer open for quotation changes."}, status=409)
+            locked_quote = fetch_all(
+                "SELECT status FROM quotation WHERE quotation_id = %s AND work_id = %s FOR UPDATE",
+                [quotation_id, work_id],
+            )
+            if not locked_quote:
+                return JsonResponse({"error": "Quotation not found."}, status=404)
+            current = (locked_quote[0]["status"] or "pending").lower()
+            if action == "negotiate":
+                if current not in {"pending", "counter_offer"}:
+                    return JsonResponse({"error": "This quotation can no longer be negotiated."}, status=409)
+                next_status = "negotiation_requested"
+            else:
+                if current not in {"pending", "counter_offer", "negotiation_requested"}:
+                    return JsonResponse({"error": "This quotation can no longer be rejected."}, status=409)
+                next_status = "rejected"
+            execute_query("UPDATE quotation SET status = %s WHERE quotation_id = %s", [next_status, quotation_id])
+        return JsonResponse({"message": "Quotation updated.", "status": next_status})
+    except Exception as e:
+        print("Error in quotation_action:", e)
+        return JsonResponse({"error": "Could not update the quotation. Please try again."}, status=500)
+
+
 # ----------------------------
 # Accept a Quotation
 # ----------------------------
@@ -314,7 +366,7 @@ def accept_quotation(request, quotation_id):
 
         # Get quotation + project details
         query = """
-            SELECT q.quotation_id, q.work_id, q.maker_id, q.price, q.estimated_date,
+            SELECT q.quotation_id, q.work_id, q.maker_id, q.price, q.estimated_date, q.status AS quotation_status,
                    lw.user_id, lw.title, lw.description, lw.pdf_report
             FROM quotation q
             JOIN listed_work lw ON q.work_id = lw.work_id
@@ -332,43 +384,46 @@ def accept_quotation(request, quotation_id):
         project_owner_id = q_data["user_id"]
 
         # Verify project ownership
-        if project_owner_id != user_id:
+        if str(project_owner_id) != str(user_id):
             return JsonResponse({"error": "Not authorized"}, status=403)
+        # Serialize accepts for this project and commit the order/status changes together.
+        with transaction.atomic():
+            locked_project = fetch_all(
+                "SELECT user_id, LOWER(COALESCE(status, 'active')) AS status FROM listed_work WHERE work_id = %s FOR UPDATE",
+                [work_id],
+            )
+            if not locked_project or str(locked_project[0]["user_id"]) != str(user_id):
+                return JsonResponse({"error": "Not authorized"}, status=403)
+            if locked_project[0]["status"] != "active":
+                return JsonResponse({"error": "This project is no longer open for acceptance."}, status=409)
+            locked_quote = fetch_all(
+                """SELECT q.status AS quotation_status, q.price, q.estimated_date,
+                          lw.title, lw.description, lw.pdf_report
+                   FROM quotation q JOIN listed_work lw ON lw.work_id = q.work_id
+                   WHERE q.quotation_id = %s AND q.work_id = %s FOR UPDATE""",
+                [quotation_id, work_id],
+            )
+            if not locked_quote or (locked_quote[0]["quotation_status"] or "pending").lower() not in {"pending", "counter_offer", "negotiation_requested"}:
+                return JsonResponse({"error": "This quotation is no longer available to accept."}, status=409)
+            if fetch_all("SELECT completed_work_id FROM completed_work WHERE quotation_id = %s", [quotation_id]):
+                return JsonResponse({"error": "This quotation has already been accepted."}, status=409)
 
-        # Insert into completed_work
-        insert_query = """
-            INSERT INTO completed_work 
-            (user_id, maker_id, quotation_id, title, description, completion_date, price, pdf_report, created_at)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
-        """
-        # Convert completion_date to string
-        completion_date_str = completion_date.isoformat() if completion_date else None
-        params = [
-            user_id,
-            maker_id,
-            q_data["quotation_id"],
-            q_data["title"],
-            q_data["description"],
-            completion_date_str,
-            price,
-            q_data["pdf_report"]
-        ]
-        execute_query(insert_query, params)
-
-        # ✅ Update listed_work status to 'Completed' instead of deleting
-        update_project_status = """
-            UPDATE listed_work
-            SET status = 'Completed'
-            WHERE work_id = %s
-        """
-        execute_query(update_project_status, [work_id])
-
-        # Update quotation statuses
-        execute_query("UPDATE quotation SET status = 'accepted' WHERE quotation_id = %s", [quotation_id])
-        execute_query(
-            "UPDATE quotation SET status = 'rejected' WHERE work_id = %s AND quotation_id != %s",
-            [work_id, quotation_id]
-        )
+            q_data.update(locked_quote[0])
+            price = q_data["price"]
+            completion_date = q_data["estimated_date"]
+            completion_date_str = completion_date.isoformat() if completion_date else None
+            execute_query(
+                """INSERT INTO completed_work
+                   (user_id, maker_id, quotation_id, title, description, completion_date, price, pdf_report, created_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())""",
+                [user_id, maker_id, quotation_id, q_data["title"], q_data["description"], completion_date_str, price, q_data["pdf_report"]],
+            )
+            execute_query("UPDATE listed_work SET status = 'Completed' WHERE work_id = %s", [work_id])
+            execute_query("UPDATE quotation SET status = 'accepted' WHERE quotation_id = %s", [quotation_id])
+            execute_query(
+                "UPDATE quotation SET status = 'rejected' WHERE work_id = %s AND quotation_id != %s",
+                [work_id, quotation_id],
+            )
         with connection.cursor() as cursor:
                 cursor.execute(
                         "SELECT name, email,phone FROM users WHERE user_id=%s",
