@@ -296,6 +296,7 @@ DEFAULT_FILE_STORAGE = "cloudinary_storage.storage.MediaCloudinaryStorage"
 RAZORPAY_KEY_ID = os.getenv("RZ_KEY_ID")
 
 RAZORPAY_KEY_SECRET = os.getenv("RZ_SECRET")
+RAZORPAY_WEBHOOK_SECRET = os.getenv("RZ_WEBHOOK_SECRET", "")
 
 
 # =====================================================

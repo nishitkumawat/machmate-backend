@@ -1,15 +1,17 @@
 import json
 import razorpay # type: ignore
 import datetime
+import html
+import logging
+import threading
 from django.shortcuts import render
 from django.contrib import messages
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
-from django.db import connection
+from django.db import connection, transaction
 from django.conf import settings
 from django.views.decorators.http import require_http_methods
-from django.core.mail import send_mail
-import requests
+from django.core.mail import EmailMultiAlternatives
 from dotenv import load_dotenv
 import os
 
@@ -17,6 +19,7 @@ load_dotenv()
 
 MSG91_AUTH_KEY = os.getenv("MSG91_AUTH_KEY")
 INTEGRATED_NUMBER = os.getenv("INTEGRATED_NUMBER")
+logger = logging.getLogger(__name__)
 
 
 # Setup Razorpay client
@@ -61,346 +64,377 @@ PERIOD_DAYS = {
     '12_months': 365
 }
 
+PERIOD_MONTHS = {'1_month': 1, '3_months': 3, '6_months': 6, '12_months': 12}
+
+
+def encode_plan_period(plan, period):
+    return f"{plan}|{period}"
+
+
+def decode_plan_period(value):
+    parts = (value or "").split("|", 1)
+    plan = parts[0]
+    period = parts[1] if len(parts) == 2 else None
+    return plan, period
+
+
+def send_plan_email(email, subject, title, intro, details=(), outro=""):
+    """Send a branded HTML receipt; email outages must not reverse a payment."""
+    if not email:
+        logger.warning("Skipping subscription email with no customer email: %s", subject)
+        return
+    esc = html.escape
+    rows = "".join(
+        f'<tr><td style="padding:9px 0;color:#697783">{esc(str(label))}</td>'
+        f'<td style="padding:9px 0;text-align:right;font-weight:700;color:#182b3a">{esc(str(value))}</td></tr>'
+        for label, value in details
+    )
+    html_body = f"""<!doctype html><html><body style="margin:0;background:#f2f5f7;font-family:Arial,sans-serif;color:#182b3a">
+    <div style="max-width:600px;margin:28px auto;background:#fff;border:1px solid #e2e8ec;border-radius:16px;overflow:hidden">
+      <div style="padding:24px 30px;background:#172b3c;color:#fff"><div style="font-size:13px;letter-spacing:2px;color:#b7c8d3">MACHMATE · BILLING</div><div style="font-size:25px;font-weight:700;margin-top:9px">{esc(title)}</div></div>
+      <div style="padding:28px 30px"><p style="font-size:16px;line-height:1.6;margin:0 0 14px">{esc(intro)}</p>
+      <table style="width:100%;border-collapse:collapse;margin:18px 0">{rows}</table>
+      <p style="font-size:14px;line-height:1.7;color:#5b6973;margin:16px 0 0">{esc(outro)}</p>
+      <div style="margin-top:25px;padding-top:17px;border-top:1px solid #e8edf0;font-size:12px;color:#83909a">If you have a question about this payment, reply to this email or contact MachMate support.</div></div>
+    </div></body></html>"""
+    text_body = "\n".join([title, "", intro, "", *[f"{label}: {value}" for label, value in details], "", outro])
+    try:
+        message = EmailMultiAlternatives(
+            subject,
+            text_body,
+            settings.DEFAULT_FROM_EMAIL or settings.EMAIL_HOST_USER,
+            [email],
+        )
+        message.attach_alternative(html_body, "text/html")
+        message.send(fail_silently=False)
+    except Exception:
+        logger.exception("Could not send subscription email: %s", subject)
+
+
+def send_plan_email_async(*args, **kwargs):
+    # Webhook responses must return promptly; SMTP is allowed to fail separately.
+    threading.Thread(target=send_plan_email, args=args, kwargs=kwargs, daemon=True).start()
+
+
+def add_subscription_period(user_id, subscription_id, plan, period, payment_id, amount, initial=False):
+    """Idempotently activate or renew the account for one paid billing cycle."""
+    encoded = encode_plan_period(plan, period)
+    now = datetime.datetime.now()
+    today = datetime.date.today()
+    days = PERIOD_DAYS[period]
+    credits = CREDITS[plan] * max(1, days // 30)
+    with transaction.atomic():
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT plan, remaining_credits, subscription_end_date, email, name FROM users WHERE user_id=%s FOR UPDATE",
+                [user_id],
+            )
+            user = cursor.fetchone()
+            if not user:
+                raise ValueError("Subscription account was not found")
+            cursor.execute(
+                "SELECT razorpay_payment_id, status FROM subscription_transactions WHERE user_id=%s AND razorpay_payment_id=%s LIMIT 1",
+                [user_id, payment_id],
+            )
+            if cursor.fetchone():
+                return {"duplicate": True, "email": user[3], "name": user[4], "end_date": user[2], "credits": user[1] or 0}
+
+            current_end = user[2]
+            start_date = current_end + datetime.timedelta(days=1) if current_end and current_end >= today else today
+            base_date = current_end if current_end and current_end >= today else today
+            end_date = base_date + datetime.timedelta(days=days)
+            updated_credits = (user[1] or 0) + credits
+
+            cursor.execute(
+                "SELECT razorpay_order_id, status FROM subscription_transactions WHERE user_id=%s AND razorpay_order_id=%s LIMIT 1",
+                [user_id, subscription_id],
+            )
+            initial_transaction = cursor.fetchone()
+            if initial_transaction and initial_transaction[1] in {"authorization_pending", "pending"}:
+                cursor.execute(
+                    "UPDATE subscription_transactions SET plan=%s, razorpay_payment_id=%s, status='success', amount=%s, updated_at=%s WHERE user_id=%s AND razorpay_order_id=%s",
+                    [encoded, payment_id, float(amount), now, user_id, subscription_id],
+                )
+            else:
+                cursor.execute(
+                    "INSERT INTO subscription_transactions (user_id, plan, amount, razorpay_order_id, razorpay_payment_id, status, created_at) VALUES (%s,%s,%s,%s,%s,'success',%s)",
+                    [user_id, encoded, float(amount), f"payment_{payment_id}", payment_id, now],
+                )
+            cursor.execute(
+                "UPDATE users SET plan=%s, remaining_credits=%s, subscription_start_date=%s, subscription_end_date=%s, razorpay_subscription_id=%s WHERE user_id=%s",
+                [plan, updated_credits, start_date, end_date, subscription_id, user_id],
+            )
+            return {"duplicate": False, "email": user[3], "name": user[4], "end_date": end_date, "credits": updated_credits}
+
 
 @csrf_exempt
 @require_http_methods(["GET"])
 def user_subscription(request):
-    """Get user's subscription info"""
     user_id = request.session.get("user_id")
-    
     if not user_id:
         return JsonResponse({'error': 'User not authenticated'}, status=401)
-
     with connection.cursor() as cursor:
-        cursor.execute("""
-            SELECT plan, remaining_credits, subscription_start_date, subscription_end_date
-            FROM users WHERE user_id = %s
-        """, [user_id])
-
+        cursor.execute("SELECT plan, remaining_credits, subscription_start_date, subscription_end_date, razorpay_subscription_id FROM users WHERE user_id=%s", [user_id])
         row = cursor.fetchone()
-
-    if row:
-        return JsonResponse({
-            'plan': row[0],
-            'remaining_credits': row[1],
-            'start_date': str(row[2]) if row[2] else None,
-            'end_date': str(row[3]) if row[3] else None,
-        })
-
-    return JsonResponse({'error': 'User not found'}, status=404)
+    if not row:
+        return JsonResponse({'error': 'User not found'}, status=404)
+    period, status = None, None
+    if row[4]:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT plan, status FROM subscription_transactions WHERE razorpay_order_id=%s AND user_id=%s ORDER BY created_at DESC LIMIT 1", [row[4], user_id])
+            transaction_row = cursor.fetchone()
+        if transaction_row:
+            _, period = decode_plan_period(transaction_row[0])
+            status = transaction_row[1]
+    active = bool(row[3] and row[3] >= datetime.date.today())
+    remote_status = None
+    cancel_at_cycle_end = False
+    if row[4]:
+        try:
+            remote = razorpay_client.subscription.fetch(row[4])
+            remote_status = remote.get('status')
+            cancel_at_cycle_end = bool(remote.get('cancel_at_cycle_end'))
+        except Exception:
+            logger.exception("Could not fetch subscription status for user %s", user_id)
+    return JsonResponse({'plan': row[0], 'period': period, 'remaining_credits': row[1] or 0,
+        'start_date': str(row[2]) if row[2] else None, 'end_date': str(row[3]) if row[3] else None,
+        'subscription_id': row[4], 'subscription_status': remote_status or status,
+        'auto_renew': bool(row[4] and remote_status not in {'cancelled', 'completed', 'expired'}),
+        'cancel_at_cycle_end': cancel_at_cycle_end, 'is_active': active})
 
 
 @csrf_exempt
 @require_http_methods(["POST"])
 def create_payment(request):
-    """Create Razorpay payment order"""
     user_id = request.session.get("user_id")
-    
     if not user_id:
         return JsonResponse({'error': 'User not authenticated'}, status=401)
-    
     try:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT role FROM users WHERE user_id = %s", [user_id])
-            role_row = cursor.fetchone()
-        if not role_row or role_row[0] != 'maker':
+            cursor.execute("SELECT role, name, email, phone, razorpay_subscription_id, subscription_end_date FROM users WHERE user_id=%s", [user_id])
+            user = cursor.fetchone()
+        if not user or user[0] != 'maker':
             return JsonResponse({'error': 'Subscription plans are available to maker accounts only'}, status=403)
-
         data = json.loads(request.body)
         plan = data.get('plan')
         period = data.get('period')
-        
         if not plan or not period:
             return JsonResponse({'error': 'Plan and period parameters are required'}, status=400)
-
-        # Validate plan and period
         if plan not in PRICES or period not in PRICES[plan]:
             return JsonResponse({'error': 'Invalid plan or period'}, status=400)
-
-        # Check if user already has this plan active
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT plan, subscription_end_date FROM users WHERE user_id = %s
-            """, [user_id])
-            user_data = cursor.fetchone()
-            
-            if user_data and user_data[0] == plan and user_data[1] and user_data[1] > datetime.date.today():
-                return JsonResponse({'error': 'You already have an active subscription for this plan'}, status=400)
-
-        # Create Razorpay order
+        if user[4] and user[5] and user[5] >= datetime.date.today():
+            try:
+                old = razorpay_client.subscription.fetch(user[4])
+                if old.get('status') not in {'cancelled', 'completed', 'expired'}:
+                    return JsonResponse({'error': 'An active subscription already exists. Cancel it at cycle end before starting another plan.'}, status=409)
+            except Exception:
+                return JsonResponse({'error': 'Your existing subscription status could not be confirmed. Please contact support before purchasing again.'}, status=409)
+        amount = PRICES[plan][period]
+        plan_id = os.getenv(f"RZ_PLAN_{plan.upper()}_{period.upper()}")
         try:
-            order = razorpay_client.order.create({
-                'amount': PRICES[plan][period],
-                'currency': 'INR',
-                'payment_capture': 1,
-                'notes': {
-                    'plan': plan,
-                    'period': period,
-                    'user_id': user_id
-                }
-            })
+            if not plan_id:
+                remote_plan = razorpay_client.plan.create({'period': 'monthly', 'interval': PERIOD_MONTHS[period],
+                    'item': {'name': f'MachMate {plan.title()} - {period.replace("_", " ")}', 'amount': amount, 'currency': 'INR'},
+                    'notes': {'plan': plan, 'period': period}})
+                plan_id = remote_plan['id']
+            subscription = razorpay_client.subscription.create({'plan_id': plan_id,
+                'total_count': max(1, min(100, 360 // PERIOD_MONTHS[period])), 'quantity': 1, 'customer_notify': 1,
+                'notes': {'user_id': str(user_id), 'plan': plan, 'period': period}})
         except Exception as e:
-            return JsonResponse({'error': f'Razorpay order creation failed: {str(e)}'}, status=500)
-
-        # Save transaction in DB (add period to notes since we don't have a period column)
+            logger.exception("Razorpay subscription creation failed")
+            return JsonResponse({'error': f'Razorpay subscription setup failed: {str(e)}'}, status=502)
         with connection.cursor() as cursor:
-            cursor.execute("""
-                INSERT INTO subscription_transactions 
-                (user_id, plan, amount, razorpay_order_id, status, created_at)
-                VALUES (%s, %s, %s, %s, 'pending', %s)
-            """, [user_id, plan, PRICES[plan][period]/100, order['id'], datetime.datetime.now()])
-
+            cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,%s,%s,'authorization_pending',%s)",
+                [user_id, encode_plan_period(plan, period), amount / 100, subscription['id'], datetime.datetime.now()])
+            cursor.execute("UPDATE users SET razorpay_subscription_id=%s WHERE user_id=%s", [subscription['id'], user_id])
+        send_plan_email_async(user[2], 'MachMate plan authorization started', 'Complete your plan setup',
+            f"Hi {user[1] or 'there'}, your MachMate {plan.title()} plan setup has started. Complete Razorpay checkout to authorize recurring payments.",
+            [('Plan', plan.title()), ('Billing period', period.replace('_', ' ')), ('Charge per cycle', f'₹{amount/100:,.2f}')],
+            'Your plan activates after Razorpay confirms the first payment. You can cancel future renewals from Plans.')
         return JsonResponse({
-            'order_id': order['id'],
-            'amount': order['amount'],
-            'currency': order['currency'],
-            'key_id': settings.RAZORPAY_KEY_ID
+            'subscription_id': subscription['id'], 'amount': amount, 'currency': 'INR',
+            'key_id': settings.RAZORPAY_KEY_ID, 'customer': {'name': user[1] or '', 'email': user[2] or '', 'contact': user[3] or ''}
         })
-        
     except json.JSONDecodeError:
         return JsonResponse({'error': 'Invalid JSON data'}, status=400)
     except Exception as e:
+        logger.exception("Could not create subscription")
         return JsonResponse({'error': f'Server error: {str(e)}'}, status=500)
 
 
 @csrf_exempt
 @require_http_methods(["POST"])
 def verify_payment(request):
-    """Verify payment and activate subscription"""
     user_id = request.session.get("user_id")
-    
     if not user_id:
         return JsonResponse({'error': 'User not authenticated'}, status=401)
-    
     try:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT role FROM users WHERE user_id = %s", [user_id])
+            cursor.execute("SELECT role, email, name FROM users WHERE user_id=%s", [user_id])
             role_row = cursor.fetchone()
         if not role_row or role_row[0] != 'maker':
             return JsonResponse({'error': 'Subscription plans are available to maker accounts only'}, status=403)
-
         data = json.loads(request.body)
-        
-        razorpay_order_id = data.get('razorpay_order_id')
+        subscription_id = data.get('razorpay_subscription_id')
         razorpay_payment_id = data.get('razorpay_payment_id')
         razorpay_signature = data.get('razorpay_signature')
-        plan = data.get('plan')
-        period = data.get('period')
-        
-        if not all([razorpay_order_id, razorpay_payment_id, razorpay_signature, plan, period]):
+        if not all([subscription_id, razorpay_payment_id, razorpay_signature]):
             return JsonResponse({'error': 'Missing required parameters'}, status=400)
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT plan, status FROM subscription_transactions WHERE razorpay_order_id=%s AND user_id=%s", [subscription_id, user_id])
+            txn = cursor.fetchone()
+            cursor.execute("SELECT razorpay_subscription_id FROM users WHERE user_id=%s", [user_id])
+            saved = cursor.fetchone()
+        if not txn or not saved or saved[0] != subscription_id:
+            return JsonResponse({'success': False, 'error': 'Subscription setup was not found'}, status=404)
+        plan, period = decode_plan_period(txn[0])
         if plan not in PRICES or period not in PRICES[plan]:
-            return JsonResponse({'error': 'Invalid plan or billing period'}, status=400)
-
-        # Verify payment signature
+            return JsonResponse({'success': False, 'error': 'Subscription plan details are invalid'}, status=400)
         try:
-            razorpay_client.utility.verify_payment_signature({
-                'razorpay_order_id': razorpay_order_id,
-                'razorpay_payment_id': razorpay_payment_id,
-                'razorpay_signature': razorpay_signature
-            })
-        except razorpay.errors.SignatureVerificationError:
-            # Update transaction status to failed
-            with connection.cursor() as cursor:
-                cursor.execute("""
-                    UPDATE subscription_transactions
-                    SET status = 'failed', updated_at = %s
-                    WHERE razorpay_order_id = %s AND user_id = %s
-                """, [datetime.datetime.now(), razorpay_order_id, user_id])
-            
+            razorpay_client.utility.verify_subscription_payment_signature({'razorpay_payment_id': razorpay_payment_id,
+                'razorpay_subscription_id': subscription_id, 'razorpay_signature': razorpay_signature})
+        except Exception:
             return JsonResponse({'success': False, 'error': 'Payment verification failed'}, status=400)
-
-        # Match the signed payment to the pending order created for this maker.
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT plan, amount, status FROM subscription_transactions
-                WHERE razorpay_order_id = %s AND user_id = %s
-            """, [razorpay_order_id, user_id])
-            transaction = cursor.fetchone()
-
-        if not transaction:
-            return JsonResponse({'success': False, 'error': 'Payment order not found'}, status=404)
-        if transaction[0] != plan or float(transaction[1]) != PRICES[plan][period] / 100:
-            return JsonResponse({'success': False, 'error': 'Payment details do not match the order'}, status=400)
-        if transaction[2] == 'success':
-            return JsonResponse({'success': False, 'error': 'This payment has already been processed'}, status=400)
-        if transaction[2] != 'pending':
-            return JsonResponse({'success': False, 'error': 'This payment order is no longer pending'}, status=400)
-
-        # Update transaction record
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                UPDATE subscription_transactions
-                SET razorpay_payment_id = %s, status = 'success', updated_at = %s
-                WHERE razorpay_order_id = %s AND user_id = %s
-            """, [razorpay_payment_id, datetime.datetime.now(), razorpay_order_id, user_id])
-
-        # Calculate subscription dates
-        start_date = datetime.date.today()
-        days_to_add = PERIOD_DAYS[period]
-        
-        # Check if user has existing subscription and extend it
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                SELECT subscription_end_date, remaining_credits 
-                FROM users WHERE user_id = %s
-            """, [user_id])
-            user_data = cursor.fetchone()
-            
-            current_end_date = user_data[0] if user_data else None
-            current_credits = user_data[1] if user_data else 0
-            
-            # If user has an active subscription, extend from current end date
-            if current_end_date and current_end_date > start_date:
-                new_end_date = current_end_date + datetime.timedelta(days=days_to_add)
-            else:
-                new_end_date = start_date + datetime.timedelta(days=days_to_add)
-            
-            # Calculate new credits (add monthly credits for the period)
-            months_in_period = days_to_add // 30
-            new_credits = current_credits + (CREDITS[plan] * months_in_period)
-
-            # Update user subscription
-            cursor.execute("""
-                UPDATE users
-                SET plan = %s,
-                    remaining_credits = %s,
-                    subscription_start_date = %s,
-                    subscription_end_date = %s
-                WHERE user_id = %s
-            """, [plan, new_credits, start_date, new_end_date, user_id])
-            
-            # Get user email for notification
-            cursor.execute("SELECT email, name,phone FROM users WHERE user_id = %s", [user_id])
-            result = cursor.fetchone()
-            if result:
-                email = result[0]
-                name = result[1]
-                phone = result[2]
-
-            # Apply pending referral reward
-            apply_pending_referral_reward(user_id)
-            
-            # Send confirmation email
-            period_name = period.replace('_', ' ').title()
-            subject = f"Your MachMate {plan.title()} Subscription is Active"
-            message = f"""
-            Hi {name},
-
-            Thank you for purchasing the {plan.title()} subscription with MachMate for {period_name}.
-            Your subscription is valid until {new_end_date.strftime('%B %d, %Y')}.
-
-            You now have {new_credits} quotation credits available.
-
-            Plan Details:
-            - Plan: {plan.title()}
-            - Duration: {period_name}
-            - Credits: {new_credits} quotations
-            - Valid Until: {new_end_date.strftime('%B %d, %Y')}
-
-            Enjoy all the premium features 🚀
-
-            Regards,
-            Team MachMate
-            """
-            send_mail(subject, message, "noreply@machmate.in", [email], fail_silently=False)
-            url = "https://api.msg91.com/api/v5/whatsapp/whatsapp-outbound-message/bulk/"
-
-            headers = {
-                "Content-Type": "application/json",
-                "authkey": MSG91_AUTH_KEY
-            }
-
-            payload = {
-                "integrated_number": INTEGRATED_NUMBER,
-                "content_type": "template",
-                "payload": {
-                    "messaging_product": "whatsapp",
-                    "type": "template",
-                    "template": {
-                        "name": "payment_success_subscription",
-                        "language": {
-                            "code": "en_US",
-                            "policy": "deterministic"
-                        },
-                        "namespace": "7482ecae_8cc7_41ff_b279_6b574570c636",
-                        "to_and_components": [
-                            {
-                                "to": [f"91{phone}"],
-                                "components": {
-                                    "body_1": {
-                                        "type": "text",
-                                        "value": name
-                                    },
-                                    "body_2": {
-                                        "type": "text",
-                                        "value": f"Rs. {PRICES[plan][period]}"
-                                    },
-                                    "body_3": {
-                                        "type": "text",
-                                        "value": ""
-                                    },
-                                    "body_4": {
-                                        "type": "text",
-                                        "value": plan
-                                    },
-                                    "body_5": {
-                                        "type": "text",
-                                        "value": new_end_date.strftime('%B %d, %Y')
-                                    }
-                                }
-                            }
-                        ]
-                    }
-                }
-            }
-
-            response = requests.post(url, json=payload, headers=headers)
+        try:
+            payment = razorpay_client.payment.fetch(razorpay_payment_id)
+            amount = float(payment['amount']) / 100
+        except Exception:
+            amount = PRICES[plan][period] / 100
+        result = add_subscription_period(user_id, subscription_id, plan, period, razorpay_payment_id, amount, initial=True)
+        if not result['duplicate']:
+            try:
+                apply_pending_referral_reward(user_id)
+            except Exception:
+                logger.exception("Could not apply pending referral reward")
+            send_plan_email_async(role_row[1], f"MachMate {plan.title()} plan payment confirmed", 'Your plan is active',
+                f"Hi {role_row[2] or 'there'}, your {plan.title()} plan payment was received and your subscription is active.",
+                [('Plan', plan.title()), ('Billing cycle', period.replace('_', ' ')), ('Payment', f'₹{amount:,.2f}'),
+                 ('Payment reference', razorpay_payment_id), ('Valid through', str(result['end_date'])), ('Credits available', result['credits'])],
+                'Your subscription will renew automatically on the selected billing cycle until you cancel it.')
         return JsonResponse({
             'success': True, 
-            'message': 'Subscription activated!',
-            'end_date': new_end_date.strftime('%Y-%m-%d'),
-            'remaining_credits': new_credits
+            'message': 'Subscription payment verified.', 'end_date': str(result['end_date']), 'remaining_credits': result['credits']
         })
-        
     except json.JSONDecodeError:
         return JsonResponse({'error': 'Invalid JSON data'}, status=400)
     except Exception as e:
-        # Update transaction status to failed in case of any error
-        with connection.cursor() as cursor:
-            cursor.execute("""
-                UPDATE subscription_transactions
-                SET status = 'failed', updated_at = %s
-                WHERE razorpay_order_id = %s AND user_id = %s
-            """, [datetime.datetime.now(), razorpay_order_id, user_id])
-        
+        logger.exception("Subscription payment verification failed")
         return JsonResponse({'error': f'Server error: {str(e)}'}, status=500)
 
 
 @csrf_exempt
 @require_http_methods(["POST"])
 def cancel_subscription(request):
-    """Cancel the maker subscription immediately"""
     user_id = request.session.get("user_id")
-    
     if not user_id:
         return JsonResponse({'error': 'User not authenticated'}, status=401)
-
     with connection.cursor() as cursor:
-        cursor.execute("SELECT role FROM users WHERE user_id = %s", [user_id])
-        role_row = cursor.fetchone()
-        if not role_row or role_row[0] != 'maker':
+        cursor.execute("SELECT role, name, email, plan, razorpay_subscription_id, subscription_end_date FROM users WHERE user_id=%s", [user_id])
+        user = cursor.fetchone()
+    if not user or user[0] != 'maker':
             return JsonResponse({'error': 'Subscription plans are available to maker accounts only'}, status=403)
-        cursor.execute("""
-            UPDATE users
-            SET plan = 'none', 
-                subscription_start_date = NULL,
-                subscription_end_date = NULL,
-                remaining_credits = 0
-            WHERE user_id = %s
-        """, [user_id])
+    subscription_id = user[4]
+    if not subscription_id:
+        return JsonResponse({'success': False, 'error': 'No renewable subscription was found. Please contact support for legacy plan changes.'}, status=409)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT plan FROM subscription_transactions WHERE user_id=%s AND razorpay_order_id=%s ORDER BY created_at DESC LIMIT 1", [user_id, subscription_id])
+        txn = cursor.fetchone()
+    try:
+        remote = razorpay_client.subscription.fetch(subscription_id)
+        if remote.get('status') not in {'cancelled', 'completed', 'expired'} and not remote.get('cancel_at_cycle_end'):
+            razorpay_client.subscription.cancel(subscription_id, {'cancel_at_cycle_end': 1})
+    except Exception as e:
+        logger.exception("Could not schedule subscription cancellation")
+        return JsonResponse({'success': False, 'error': f'Could not cancel automatic renewal: {str(e)}'}, status=502)
+    send_plan_email_async(user[2], 'MachMate automatic renewal cancelled', 'Renewal cancellation scheduled',
+        f"Hi {user[1] or 'there'}, automatic renewal for your {user[3]} plan has been turned off.",
+        [('Plan', str(user[3]).title()), ('Access through', str(user[5] or 'the current paid period')), ('Subscription', subscription_id)],
+        'Your plan and remaining credits stay available through the end of the paid period. No further renewal charge is intended.')
+    with connection.cursor() as cursor:
+        cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,0,%s,'cancellation_scheduled',%s)",
+            [user_id, txn[0] if txn else user[3], f"cancel_{subscription_id}_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}", datetime.datetime.now()])
+    return JsonResponse({'success': True, 'cancel_at_cycle_end': True, 'end_date': str(user[5]) if user[5] else None,
+        'message': 'Automatic renewal cancelled. Your plan remains active through the paid period.'})
 
-    return JsonResponse({'success': True, 'message': 'Subscription cancelled successfully'})
+
+@csrf_exempt
+@require_http_methods(["POST"])
+def razorpay_webhook(request):
+    secret = getattr(settings, 'RAZORPAY_WEBHOOK_SECRET', '')
+    signature = request.headers.get('X-Razorpay-Signature', '')
+    if not secret:
+        logger.error("Razorpay webhook secret is not configured")
+        return JsonResponse({'error': 'Webhook is not configured'}, status=503)
+    try:
+        razorpay_client.utility.verify_webhook_signature(request.body.decode('utf-8'), signature, secret)
+    except Exception:
+        return JsonResponse({'error': 'Invalid webhook signature'}, status=400)
+    try:
+        body = json.loads(request.body)
+        event = body.get('event', '')
+        payload = body.get('payload', {})
+        sub = (payload.get('subscription', {}) or {}).get('entity', {}) or {}
+        payment = (payload.get('payment', {}) or {}).get('entity', {}) or {}
+        subscription_id = sub.get('id') or payment.get('subscription_id')
+        if not subscription_id:
+            return JsonResponse({'received': True})
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT user_id, email, name, plan, remaining_credits, subscription_end_date FROM users WHERE razorpay_subscription_id=%s LIMIT 1", [subscription_id])
+            user = cursor.fetchone()
+            cursor.execute("SELECT plan, status FROM subscription_transactions WHERE razorpay_order_id=%s LIMIT 1", [subscription_id])
+            txn = cursor.fetchone()
+        if not user:
+            logger.warning("Webhook subscription not linked to account: %s", subscription_id)
+            return JsonResponse({'received': True})
+        plan, period = decode_plan_period(txn[0] if txn else '')
+        if event == 'subscription.charged':
+            payment_id = payment.get('id')
+            if not payment_id:
+                return JsonResponse({'error': 'Missing payment reference'}, status=400)
+            if plan not in PRICES or period not in PRICES[plan]:
+                plan, period = sub.get('notes', {}).get('plan'), sub.get('notes', {}).get('period')
+            if plan not in PRICES or period not in PRICES[plan]:
+                logger.error("Could not identify plan for charged subscription %s", subscription_id)
+                return JsonResponse({'error': 'Plan details missing'}, status=400)
+            amount = float(payment.get('amount', PRICES[plan][period])) / 100
+            result = add_subscription_period(user[0], subscription_id, plan, period, payment_id, amount)
+            if not result['duplicate']:
+                first_payment = txn and txn[1] in {'authorization_pending', 'pending'}
+                subject = f"MachMate {plan.title()} plan payment confirmed" if first_payment else f"MachMate {plan.title()} renewal successful"
+                title = 'Your plan is active' if first_payment else 'Your renewal payment succeeded'
+                intro = f"Hi {user[2] or 'there'}, your {plan.title()} plan payment was received and your subscription is active." if first_payment else f"Hi {user[2] or 'there'}, your automatic {plan.title()} plan renewal was charged successfully."
+                send_plan_email_async(user[1], subject, title,
+                    intro,
+                    [('Plan', plan.title()), ('Billing cycle', period.replace('_', ' ')), ('Payment', f'₹{amount:,.2f}'),
+                     ('Payment reference', payment_id), ('Valid through', str(result['end_date'])), ('Credits available', result['credits'])],
+                    'This message is your renewal receipt. Contact support if you do not recognize the charge.')
+        elif event in {'subscription.pending', 'subscription.halted'}:
+            state = 'payment retry pending' if event.endswith('pending') else 'automatic renewal halted'
+            send_plan_email_async(user[1], f"MachMate subscription: {state}", 'Action needed for your plan payment',
+                f"Hi {user[2] or 'there'}, Razorpay reported that the automatic payment for your MachMate plan needs attention ({state}).",
+                [('Plan', str(user[3]).title()), ('Current access through', str(user[5] or 'not available')), ('Subscription', subscription_id)],
+                'Please update or retry your payment method in Razorpay Checkout/support. Access remains governed by your paid-through date; we have not added renewal credits for this failed charge.')
+            event_id = request.headers.get('X-Razorpay-Event-Id') or f"{event}_{subscription_id}_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}"
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 FROM subscription_transactions WHERE razorpay_order_id=%s LIMIT 1", [f'event_{event_id}'])
+                if not cursor.fetchone():
+                    cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,0,%s,%s,%s)",
+                        [user[0], txn[0] if txn else user[3], f'event_{event_id}', event, datetime.datetime.now()])
+        elif event == 'subscription.cancelled':
+            event_id = request.headers.get('X-Razorpay-Event-Id') or f"cancelled_{subscription_id}"
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT 1 FROM subscription_transactions WHERE razorpay_order_id=%s LIMIT 1", [f'event_{event_id}'])
+                if not cursor.fetchone():
+                    cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,0,%s,'subscription.cancelled',%s)",
+                        [user[0], txn[0] if txn else user[3], f'event_{event_id}', datetime.datetime.now()])
+                cursor.execute("UPDATE users SET plan='none', subscription_start_date=NULL, subscription_end_date=NULL, remaining_credits=0, razorpay_subscription_id=NULL WHERE user_id=%s", [user[0]])
+            send_plan_email_async(user[1], 'MachMate subscription ended', 'Your plan has ended',
+                f"Hi {user[2] or 'there'}, your MachMate {user[3]} subscription has ended and future renewals are stopped.",
+                [('Plan', str(user[3]).title()), ('Subscription', subscription_id)], 'You can choose a plan again from the Plans page.')
+        return JsonResponse({'received': True})
+    except Exception:
+        logger.exception("Could not process Razorpay subscription webhook")
+        return JsonResponse({'error': 'Webhook processing failed'}, status=500)
 
 
 @csrf_exempt
@@ -514,17 +548,22 @@ def subscription_history(request):
             FROM subscription_transactions 
             WHERE user_id = %s 
             ORDER BY created_at DESC
+            LIMIT 200
         """, [user_id])
         
         transactions = []
         for row in cursor.fetchall():
+            plan, period = decode_plan_period(row[0])
             transactions.append({
-                'plan': row[0],
+                'plan': plan,
+                'period': period,
                 'amount': float(row[1]),
                 'status': row[2],
                 'created_at': str(row[3]),
                 'order_id': row[4],
-                'payment_id': row[5]
+                'payment_id': row[5],
+                'reference': row[5] or row[4],
+                'receipt_available': bool(row[2] == 'success' and row[5]),
             })
 
     return JsonResponse({'transactions': transactions})
