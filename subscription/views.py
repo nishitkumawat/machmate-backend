@@ -78,6 +78,20 @@ def decode_plan_period(value):
     return plan, period
 
 
+def period_for_amount(plan, amount):
+    """Recover a legacy-table billing period from the exact stored charge."""
+    if plan not in PRICES or amount is None:
+        return None
+    try:
+        charged_paise = round(float(amount) * 100)
+    except (TypeError, ValueError):
+        return None
+    for period, price in PRICES[plan].items():
+        if charged_paise == price:
+            return period
+    return None
+
+
 def send_plan_email(email, subject, title, intro, details=(), outro=""):
     """Send a branded HTML receipt; email outages must not reverse a payment."""
     if not email:
@@ -118,7 +132,6 @@ def send_plan_email_async(*args, **kwargs):
 
 def add_subscription_period(user_id, subscription_id, plan, period, payment_id, amount, initial=False):
     """Idempotently activate or renew the account for one paid billing cycle."""
-    encoded = encode_plan_period(plan, period)
     now = datetime.datetime.now()
     today = datetime.date.today()
     days = PERIOD_DAYS[period]
@@ -153,12 +166,12 @@ def add_subscription_period(user_id, subscription_id, plan, period, payment_id, 
             if initial_transaction and initial_transaction[1] in {"authorization_pending", "pending"}:
                 cursor.execute(
                     "UPDATE subscription_transactions SET plan=%s, razorpay_payment_id=%s, status='success', amount=%s, updated_at=%s WHERE user_id=%s AND razorpay_order_id=%s",
-                    [encoded, payment_id, float(amount), now, user_id, subscription_id],
+                    [plan, payment_id, float(amount), now, user_id, subscription_id],
                 )
             else:
                 cursor.execute(
                     "INSERT INTO subscription_transactions (user_id, plan, amount, razorpay_order_id, razorpay_payment_id, status, created_at) VALUES (%s,%s,%s,%s,%s,'success',%s)",
-                    [user_id, encoded, float(amount), f"payment_{payment_id}", payment_id, now],
+                    [user_id, plan, float(amount), f"payment_{payment_id}", payment_id, now],
                 )
             cursor.execute(
                 "UPDATE users SET plan=%s, remaining_credits=%s, subscription_start_date=%s, subscription_end_date=%s, razorpay_subscription_id=%s WHERE user_id=%s",
@@ -181,10 +194,11 @@ def user_subscription(request):
     period, status = None, None
     if row[4]:
         with connection.cursor() as cursor:
-            cursor.execute("SELECT plan, status FROM subscription_transactions WHERE razorpay_order_id=%s AND user_id=%s ORDER BY created_at DESC LIMIT 1", [row[4], user_id])
+            cursor.execute("SELECT plan, status, amount FROM subscription_transactions WHERE razorpay_order_id=%s AND user_id=%s ORDER BY created_at DESC LIMIT 1", [row[4], user_id])
             transaction_row = cursor.fetchone()
         if transaction_row:
-            _, period = decode_plan_period(transaction_row[0])
+            stored_plan, period = decode_plan_period(transaction_row[0])
+            period = period or period_for_amount(stored_plan, transaction_row[2])
             status = transaction_row[1]
     active = bool(row[3] and row[3] >= datetime.date.today())
     remote_status = None
@@ -245,7 +259,7 @@ def create_payment(request):
             return JsonResponse({'error': f'Razorpay subscription setup failed: {str(e)}'}, status=502)
         with connection.cursor() as cursor:
             cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,%s,%s,'pending',%s)",
-                [user_id, encode_plan_period(plan, period), amount / 100, subscription['id'], datetime.datetime.now()])
+                [user_id, plan, amount / 100, subscription['id'], datetime.datetime.now()])
             cursor.execute("UPDATE users SET razorpay_subscription_id=%s WHERE user_id=%s", [subscription['id'], user_id])
         send_plan_email_async(user[2], 'MachMate plan authorization started', 'Complete your plan setup',
             f"Hi {user[1] or 'there'}, your MachMate {plan.title()} plan setup has started. Complete Razorpay checkout to authorize recurring payments.",
@@ -281,13 +295,14 @@ def verify_payment(request):
         if not all([subscription_id, razorpay_payment_id, razorpay_signature]):
             return JsonResponse({'error': 'Missing required parameters'}, status=400)
         with connection.cursor() as cursor:
-            cursor.execute("SELECT plan, status FROM subscription_transactions WHERE razorpay_order_id=%s AND user_id=%s", [subscription_id, user_id])
+            cursor.execute("SELECT plan, status, amount FROM subscription_transactions WHERE razorpay_order_id=%s AND user_id=%s", [subscription_id, user_id])
             txn = cursor.fetchone()
             cursor.execute("SELECT razorpay_subscription_id FROM users WHERE user_id=%s", [user_id])
             saved = cursor.fetchone()
         if not txn or not saved or saved[0] != subscription_id:
             return JsonResponse({'success': False, 'error': 'Subscription setup was not found'}, status=404)
         plan, period = decode_plan_period(txn[0])
+        period = period or period_for_amount(plan, txn[2])
         if plan not in PRICES or period not in PRICES[plan]:
             return JsonResponse({'success': False, 'error': 'Subscription plan details are invalid'}, status=400)
         try:
@@ -381,18 +396,22 @@ def razorpay_webhook(request):
         with connection.cursor() as cursor:
             cursor.execute("SELECT user_id, email, name, plan, remaining_credits, subscription_end_date FROM users WHERE razorpay_subscription_id=%s LIMIT 1", [subscription_id])
             user = cursor.fetchone()
-            cursor.execute("SELECT plan, status FROM subscription_transactions WHERE razorpay_order_id=%s LIMIT 1", [subscription_id])
+            cursor.execute("SELECT plan, status, amount FROM subscription_transactions WHERE razorpay_order_id=%s LIMIT 1", [subscription_id])
             txn = cursor.fetchone()
         if not user:
             logger.warning("Webhook subscription not linked to account: %s", subscription_id)
             return JsonResponse({'received': True})
         plan, period = decode_plan_period(txn[0] if txn else '')
+        if txn:
+            period = period or period_for_amount(plan, txn[2])
         if event == 'subscription.charged':
             payment_id = payment.get('id')
             if not payment_id:
                 return JsonResponse({'error': 'Missing payment reference'}, status=400)
             if plan not in PRICES or period not in PRICES[plan]:
                 plan, period = sub.get('notes', {}).get('plan'), sub.get('notes', {}).get('period')
+            if plan in PRICES and period not in PRICES[plan]:
+                period = period_for_amount(plan, float(payment.get('amount', 0)) / 100)
             if plan not in PRICES or period not in PRICES[plan]:
                 logger.error("Could not identify plan for charged subscription %s", subscription_id)
                 return JsonResponse({'error': 'Plan details missing'}, status=400)
@@ -554,6 +573,7 @@ def subscription_history(request):
         transactions = []
         for row in cursor.fetchall():
             plan, period = decode_plan_period(row[0])
+            period = period or period_for_amount(plan, row[1])
             transactions.append({
                 'plan': plan,
                 'period': period,
