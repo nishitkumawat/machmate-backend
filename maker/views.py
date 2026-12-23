@@ -10,7 +10,7 @@ from rest_framework.decorators import api_view, permission_classes
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
-from datetime import date, datetime, timedelta
+from datetime import date
 
 
 # Helpers
@@ -26,17 +26,27 @@ def execute_query(query, params=()):
         return cursor.lastrowid
 
 
-def maker_can_view_buyer_details(user_id):
-    """Only active Pro and Premium makers can see buyer contact details."""
+def maker_active_plan(user_id):
+    """Return a maker's current plan only while its paid access period is live."""
     rows = fetch_all(
         "SELECT LOWER(COALESCE(plan, '')) AS plan, subscription_end_date FROM users WHERE user_id = %s AND role = 'maker'",
         [user_id],
     )
     if not rows:
-        return False
+        return None
     plan = rows[0]["plan"]
     end_date = rows[0]["subscription_end_date"]
-    return plan in {"pro", "premium"} and end_date is not None and end_date >= date.today()
+    return plan if plan in {"basic", "pro", "premium"} and end_date is not None and end_date >= date.today() else None
+
+
+def maker_can_view_buyer_details(user_id):
+    """Only active Pro and Premium makers can see buyer contact details."""
+    return maker_active_plan(user_id) in {"pro", "premium"}
+
+
+def maker_can_view_competitor_quotes(user_id):
+    """Only an active Premium maker can inspect competing quotations."""
+    return maker_active_plan(user_id) == "premium"
 
 # ----------------------------
 # Maker Company Details
@@ -108,22 +118,6 @@ def maker_company_details(request):
             
             execute_query(query, params)
             
-            # Automatically assign Premium Plan if the maker just added their company profile
-            today = datetime.now()
-            next_year = today + timedelta(days=365)
-            # Update user plan
-            execute_query(
-                "UPDATE users SET plan=%s, remaining_credits=%s, subscription_start_date=%s, subscription_end_date=%s WHERE user_id=%s",
-                ['premium', 9999, today.date(), next_year.date(), user_id]
-            )
-            # Prevent logging multiple times by checking if it already exists or just logging "COMPANY_ADD_PREMIUM"
-            # It's an INSERT into subscription_transactions
-            execute_query(
-                "INSERT INTO subscription_transactions (user_id, plan, amount, razorpay_order_id, razorpay_payment_id, status, created_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                [user_id, 'premium', 0, 'ONBOARDING_FREE', 'ONBOARDING_FREE', 'success', today]
-            )
-            
             return JsonResponse({"message": "Company details saved successfully"})
 
         except json.JSONDecodeError:
@@ -191,9 +185,35 @@ def maker_open_projects(request):
             base_query += " ORDER BY lw.created_at DESC"
 
         projects = fetch_all(base_query, params)
+        subscription_rows = fetch_all("SELECT remaining_credits FROM users WHERE user_id=%s", [user_id])
+        has_quote_credit = bool(subscription_rows and (subscription_rows[0]["remaining_credits"] or 0) > 0)
+        can_submit_quotation = bool(maker_active_plan(user_id) and has_quote_credit)
+        can_view_competitor_quotes = maker_can_view_competitor_quotes(user_id)
+        competitors_by_project = {}
+        if can_view_competitor_quotes and projects:
+            work_ids = [project["id"] for project in projects]
+            placeholders = ",".join(["%s"] * len(work_ids))
+            competitors = fetch_all(
+                f"""SELECT q.work_id, q.quotation_id, q.price, q.estimated_date, q.description,
+                           q.pdf_quotation, q.status, q.created_at, u.name AS maker_name,
+                           COALESCE(mcd.company_name, u.name) AS company_name
+                    FROM quotation q
+                    JOIN users u ON u.user_id=q.maker_id
+                    LEFT JOIN maker_company_details mcd ON mcd.maker_id=q.maker_id
+                    WHERE q.work_id IN ({placeholders}) AND q.maker_id <> %s
+                    ORDER BY q.work_id, q.created_at DESC""",
+                [*work_ids, user_id],
+            )
+            for competitor in competitors:
+                competitor["price"] = float(competitor["price"] or 0)
+                competitor["estimated_date"] = str(competitor["estimated_date"]) if competitor["estimated_date"] else None
+                competitor["created_at"] = str(competitor["created_at"]) if competitor["created_at"] else None
+                competitors_by_project.setdefault(competitor["work_id"], []).append(competitor)
 
         for project in projects:
             project["can_view_owner_details"] = can_view_buyer_details
+            project["can_view_competitor_quotes"] = can_view_competitor_quotes
+            project["can_submit_quotation"] = can_submit_quotation
             if can_view_buyer_details:
                 project["owner_details"] = {
                     "name": project.pop("buyer_name", None),
@@ -207,6 +227,11 @@ def maker_open_projects(request):
                 project.pop("buyer_name", None)
                 project.pop("buyer_email", None)
                 project.pop("buyer_phone", None)
+                project.pop("address", None)
+            if can_view_competitor_quotes:
+                project["competitor_quotes"] = competitors_by_project.get(project["id"], [])
+            else:
+                project["quotation_count"] = None
 
         return JsonResponse(projects, safe=False)
 
@@ -223,6 +248,8 @@ def create_quotation(request, project_id):
             return JsonResponse({"error": "Unauthorized"}, status=401)
         if not fetch_all("SELECT user_id FROM users WHERE user_id = %s AND role = 'maker'", [user_id]):
             return JsonResponse({"error": "Only maker accounts can submit quotations."}, status=403)
+        if not maker_active_plan(user_id):
+            return JsonResponse({"error": "An active Basic, Pro, or Premium plan is required to submit quotations."}, status=403)
 
         # Default values
         amount = description = completion_date = None
@@ -281,16 +308,25 @@ def create_quotation(request, project_id):
             except Exception as e:
                 return JsonResponse({"error": f"Failed to upload PDF: {str(e)}"}, status=500)
 
-        # Insert into DB
-        query = """
-            INSERT INTO quotation 
-            (work_id, maker_id, description, pdf_quotation, price, estimated_date, status)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-        """
-        params = [project_id, user_id, description, pdf_url, amount, completion_date, "pending"]
-
         try:
-            execute_query(query, params)
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    cursor.execute("SELECT LOWER(COALESCE(plan,'')), remaining_credits, subscription_end_date FROM users WHERE user_id=%s AND role='maker' FOR UPDATE", [user_id])
+                    subscription = cursor.fetchone()
+                    if (not subscription or subscription[0] not in {"basic", "pro", "premium"}
+                            or not subscription[2] or subscription[2] < date.today()):
+                        return JsonResponse({"error": "Your plan is not active. Choose a plan to submit a quotation."}, status=403)
+                    if not subscription[1] or subscription[1] <= 0:
+                        return JsonResponse({"error": "You have used all quotation credits for this plan period."}, status=403)
+                    cursor.execute("SELECT quotation_id FROM quotation WHERE maker_id=%s AND work_id=%s LIMIT 1", [user_id, project_id])
+                    if cursor.fetchone():
+                        return JsonResponse({"error": "You have already submitted a quotation for this project"}, status=400)
+                    cursor.execute("""
+                        INSERT INTO quotation
+                        (work_id, maker_id, description, pdf_quotation, price, estimated_date, status)
+                        VALUES (%s, %s, %s, %s, %s, %s, 'pending')
+                    """, [project_id, user_id, description, pdf_url, amount, completion_date])
+                    cursor.execute("UPDATE users SET remaining_credits=remaining_credits-1 WHERE user_id=%s", [user_id])
         except Exception as e:
             return JsonResponse({"error": f"Database error: {str(e)}"}, status=500)
 
@@ -574,11 +610,13 @@ def product_details(request, product_id):
         with connection.cursor() as cursor:
             # Get viewer's plan if logged in
             viewer_plan = "none"
+            viewer_is_maker = False
             if user_id:
-                cursor.execute("SELECT plan FROM users WHERE user_id = %s", [user_id])
+                cursor.execute("SELECT role, plan FROM users WHERE user_id = %s", [user_id])
                 viewer_row = cursor.fetchone()
                 if viewer_row:
-                    viewer_plan = viewer_row[0]
+                    viewer_is_maker = viewer_row[0] == "maker"
+                    viewer_plan = viewer_row[1]
 
             # Get product details with Uploader's info and Company details
             product_query = """
@@ -637,9 +675,15 @@ def product_details(request, product_id):
                 JOIN users u ON q.maker_id = u.user_id
                 LEFT JOIN maker_company_details mcd ON q.maker_id = mcd.maker_id
                 WHERE q.work_id = %s
-                ORDER BY q.price ASC
             """
-            cursor.execute(quotations_query, [product_id])
+            quotation_params = [product_id]
+            if viewer_is_maker and not maker_can_view_competitor_quotes(user_id):
+                quotations_query += " AND q.maker_id = %s"
+                quotation_params.append(user_id)
+            elif not user_id:
+                quotations_query += " AND 1=0"
+            quotations_query += " ORDER BY q.price ASC"
+            cursor.execute(quotations_query, quotation_params)
             quotation_rows = cursor.fetchall()
             quotation_columns = [col[0] for col in cursor.description]
             quotations = [dict(zip(quotation_columns, row)) for row in quotation_rows]
@@ -684,6 +728,7 @@ def product_details(request, product_id):
             "is_premium_user": uploader_is_premium, # Kept for backward compatibility if frontend uses it
             "quotations": quotations,
             "user_quotation": user_quotation,
+            "can_view_competitor_quotes": bool(user_id and maker_can_view_competitor_quotes(user_id)),
             "viewer_plan": viewer_plan # Helpful for frontend debugging
         }
         
