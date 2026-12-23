@@ -244,7 +244,7 @@ def create_payment(request):
             logger.exception("Razorpay subscription creation failed")
             return JsonResponse({'error': f'Razorpay subscription setup failed: {str(e)}'}, status=502)
         with connection.cursor() as cursor:
-            cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,%s,%s,'authorization_pending',%s)",
+            cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,%s,%s,'pending',%s)",
                 [user_id, encode_plan_period(plan, period), amount / 100, subscription['id'], datetime.datetime.now()])
             cursor.execute("UPDATE users SET razorpay_subscription_id=%s WHERE user_id=%s", [subscription['id'], user_id])
         send_plan_email_async(user[2], 'MachMate plan authorization started', 'Complete your plan setup',
@@ -351,7 +351,7 @@ def cancel_subscription(request):
         [('Plan', str(user[3]).title()), ('Access through', str(user[5] or 'the current paid period')), ('Subscription', subscription_id)],
         'Your plan and remaining credits stay available through the end of the paid period. No further renewal charge is intended.')
     with connection.cursor() as cursor:
-        cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,0,%s,'cancellation_scheduled',%s)",
+        cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,0,%s,'cancelled',%s)",
             [user_id, txn[0] if txn else user[3], f"cancel_{subscription_id}_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}", datetime.datetime.now()])
     return JsonResponse({'success': True, 'cancel_at_cycle_end': True, 'end_date': str(user[5]) if user[5] else None,
         'message': 'Automatic renewal cancelled. Your plan remains active through the paid period.'})
@@ -419,13 +419,13 @@ def razorpay_webhook(request):
                 cursor.execute("SELECT 1 FROM subscription_transactions WHERE razorpay_order_id=%s LIMIT 1", [f'event_{event_id}'])
                 if not cursor.fetchone():
                     cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,0,%s,%s,%s)",
-                        [user[0], txn[0] if txn else user[3], f'event_{event_id}', event, datetime.datetime.now()])
+                        [user[0], txn[0] if txn else user[3], f'event_{event_id}', 'failed' if event == 'subscription.halted' else 'pending', datetime.datetime.now()])
         elif event == 'subscription.cancelled':
             event_id = request.headers.get('X-Razorpay-Event-Id') or f"cancelled_{subscription_id}"
             with connection.cursor() as cursor:
                 cursor.execute("SELECT 1 FROM subscription_transactions WHERE razorpay_order_id=%s LIMIT 1", [f'event_{event_id}'])
                 if not cursor.fetchone():
-                    cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,0,%s,'subscription.cancelled',%s)",
+                    cursor.execute("INSERT INTO subscription_transactions (user_id,plan,amount,razorpay_order_id,status,created_at) VALUES (%s,%s,0,%s,'cancelled',%s)",
                         [user[0], txn[0] if txn else user[3], f'event_{event_id}', datetime.datetime.now()])
                 cursor.execute("UPDATE users SET plan='none', subscription_start_date=NULL, subscription_end_date=NULL, remaining_credits=0, razorpay_subscription_id=NULL WHERE user_id=%s", [user[0]])
             send_plan_email_async(user[1], 'MachMate subscription ended', 'Your plan has ended',
