@@ -11,6 +11,7 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework import status
 from datetime import date
+from buyer.models import ProjectActivity, SavedProject, SavedSearch
 
 
 # Helpers
@@ -185,6 +186,7 @@ def maker_open_projects(request):
             base_query += " ORDER BY lw.created_at DESC"
 
         projects = fetch_all(base_query, params)
+        saved_ids = set(SavedProject.objects.filter(user_id=user_id).values_list("work_id", flat=True))
         subscription_rows = fetch_all("SELECT remaining_credits FROM users WHERE user_id=%s", [user_id])
         has_quote_credit = bool(subscription_rows and (subscription_rows[0]["remaining_credits"] or 0) > 0)
         can_submit_quotation = bool(maker_active_plan(user_id) and has_quote_credit)
@@ -214,6 +216,7 @@ def maker_open_projects(request):
             project["can_view_owner_details"] = can_view_buyer_details
             project["can_view_competitor_quotes"] = can_view_competitor_quotes
             project["can_submit_quotation"] = can_submit_quotation
+            project["is_saved"] = project["id"] in saved_ids
             if can_view_buyer_details:
                 project["owner_details"] = {
                     "name": project.pop("buyer_name", None),
@@ -237,6 +240,86 @@ def maker_open_projects(request):
 
     except Exception as e:
         return JsonResponse({"error": str(e)}, status=500)
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def saved_projects(request):
+    user_id = request.session.get("user_id")
+    if not user_id:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
+    if not fetch_all("SELECT user_id FROM users WHERE user_id=%s AND role='maker'", [user_id]):
+        return JsonResponse({"error": "Only makers can save project opportunities."}, status=403)
+    if request.method == "POST":
+        try:
+            work_id = int(json.loads(request.body or b"{}").get("work_id"))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return JsonResponse({"error": "A valid project id is required."}, status=400)
+        if not fetch_all("SELECT work_id FROM listed_work WHERE work_id=%s", [work_id]):
+            return JsonResponse({"error": "Project not found."}, status=404)
+        SavedProject.objects.get_or_create(user_id=user_id, work_id=work_id)
+        return JsonResponse({"success": True, "is_saved": True})
+    saved_ids = list(SavedProject.objects.filter(user_id=user_id).values_list("work_id", flat=True))
+    if not saved_ids:
+        return JsonResponse({"projects": []})
+    placeholders = ",".join(["%s"] * len(saved_ids))
+    projects = fetch_all(
+        f"""SELECT lw.work_id AS id, lw.title AS name, lw.description, lw.estimated_price AS price,
+                   lw.estimated_date, lw.city, lw.state, lw.status, lw.created_at,
+                   (SELECT COUNT(*) FROM quotation q WHERE q.work_id=lw.work_id) AS quotation_count,
+                   EXISTS(SELECT 1 FROM quotation q2 WHERE q2.work_id=lw.work_id AND q2.maker_id=%s) AS has_own_quote
+            FROM listed_work lw WHERE lw.work_id IN ({placeholders}) ORDER BY lw.created_at DESC""",
+        [user_id, *saved_ids],
+    )
+    for project in projects:
+        project["price"] = float(project["price"] or 0)
+        project["is_open"] = str(project["status"] or "active").lower() == "active" and not bool(project["has_own_quote"])
+        project["created_at"] = str(project["created_at"]) if project["created_at"] else None
+    return JsonResponse({"projects": projects})
+
+
+@csrf_exempt
+@require_http_methods(["DELETE"])
+def unsave_project(request, project_id):
+    user_id = request.session.get("user_id")
+    if not user_id:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
+    SavedProject.objects.filter(user_id=user_id, work_id=project_id).delete()
+    return JsonResponse({"success": True, "is_saved": False})
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+def saved_searches(request):
+    user_id = request.session.get("user_id")
+    if not user_id:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
+    if request.method == "GET":
+        searches = list(SavedSearch.objects.filter(user_id=user_id).values("id", "name", "query", "sort", "created_at"))
+        for search in searches:
+            search["created_at"] = search["created_at"].isoformat()
+        return JsonResponse({"searches": searches})
+    try:
+        data = json.loads(request.body or b"{}")
+        name = str(data.get("name", "")).strip()[:80]
+        query = str(data.get("query", "")).strip()[:255]
+        sort = data.get("sort", "newest")
+    except (json.JSONDecodeError, AttributeError):
+        return JsonResponse({"error": "Invalid saved search."}, status=400)
+    if not name or sort not in {"newest", "oldest", "low", "high"}:
+        return JsonResponse({"error": "Enter a name and a valid sort option."}, status=400)
+    saved = SavedSearch.objects.create(user_id=user_id, name=name, query=query, sort=sort)
+    return JsonResponse({"success": True, "search": {"id": saved.id, "name": saved.name, "query": saved.query, "sort": saved.sort}}, status=201)
+
+
+@csrf_exempt
+@require_http_methods(["DELETE"])
+def delete_saved_search(request, search_id):
+    user_id = request.session.get("user_id")
+    if not user_id:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
+    SavedSearch.objects.filter(id=search_id, user_id=user_id).delete()
+    return JsonResponse({"success": True})
 
 # ----------------------------
 @csrf_exempt
@@ -330,6 +413,7 @@ def create_quotation(request, project_id):
         except Exception as e:
             return JsonResponse({"error": f"Database error: {str(e)}"}, status=500)
 
+        ProjectActivity.objects.create(work_id=project_id, actor_user_id=user_id, actor_role="maker", event_type="quotation_submitted", detail="Maker submitted a quotation")
         return JsonResponse({"message": "Quotation submitted successfully"}, status=201)
 
     except Exception as e:
@@ -804,6 +888,7 @@ def delete_quotation(request, quotation_id):
                     "UPDATE quotation SET price=%s, description=%s, estimated_date=%s, status='counter_offer' WHERE quotation_id=%s AND maker_id=%s",
                     [price, description, estimated_date, quotation_id, user_id],
                 )
+                ProjectActivity.objects.create(work_id=quotation_result[0]["work_id"], actor_user_id=user_id, actor_role="maker", event_type="quotation_revised", detail="Maker submitted a revised quotation")
             return JsonResponse({"message": "Revised quotation sent to the buyer.", "status": "counter_offer"})
 
         if current_status != "pending":

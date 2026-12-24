@@ -8,6 +8,7 @@ from django.core.mail import send_mail
 import requests
 from dotenv import load_dotenv
 import os
+from .models import ProjectActivity
 
 load_dotenv()
 
@@ -121,7 +122,8 @@ def create_project(request):
 
 — Team MachMate
         """
-        execute_query(query, [user_id, name, description, maxPrice, estimatedDate, address, state, city, pdf_url])
+        work_id = execute_query(query, [user_id, name, description, maxPrice, estimatedDate, address, state, city, pdf_url])
+        ProjectActivity.objects.create(work_id=work_id, actor_user_id=user_id, actor_role="buyer", event_type="project_created", detail="Project posted")
         try:
             notify_vendors_bulk(whatsapp_msg)
         except Exception as e:
@@ -152,6 +154,12 @@ def notify_vendors_bulk(base_message):
 def update_project(request, project_id):
     if request.method == "POST":  # Changed from PUT to POST
         try:
+            user_id = request.session.get("user_id")
+            if not user_id:
+                return JsonResponse({"error": "Unauthorized"}, status=401)
+            owner = fetch_all("SELECT user_id FROM listed_work WHERE work_id=%s", [project_id])
+            if not owner or str(owner[0]["user_id"]) != str(user_id):
+                return JsonResponse({"error": "Not authorized"}, status=403)
             # Now request.POST will be populated automatically
             name = request.POST.get("name")
             description = request.POST.get("description")
@@ -201,6 +209,7 @@ def update_project(request, project_id):
                 return JsonResponse({"error": "Missing required fields"}, status=400)
             
             execute_query(query, params)
+            ProjectActivity.objects.create(work_id=project_id, actor_user_id=user_id, actor_role="buyer", event_type="project_updated", detail="Project details updated")
             return JsonResponse({"message": "Project updated"}, status=200)
             
         except Exception as e:
@@ -302,6 +311,33 @@ def get_project_quotations(request, project_id):
 
 
 @csrf_exempt
+@require_http_methods(["GET"])
+def project_activity(request, project_id):
+    user_id = request.session.get("user_id")
+    if not user_id:
+        return JsonResponse({"error": "Unauthorized"}, status=401)
+    project = fetch_all("SELECT user_id, title, created_at FROM listed_work WHERE work_id=%s", [project_id])
+    if not project:
+        return JsonResponse({"error": "Project not found."}, status=404)
+    owner_id = project[0]["user_id"]
+    role = fetch_all("SELECT role FROM users WHERE user_id=%s", [user_id])
+    if str(owner_id) != str(user_id) and (not role or role[0]["role"] != "maker"):
+        return JsonResponse({"error": "Not authorized"}, status=403)
+    events = [{"event_type": "project_created", "detail": "Project posted", "created_at": project[0]["created_at"], "actor_role": "buyer"}]
+    for item in ProjectActivity.objects.filter(work_id=project_id).values("event_type", "detail", "created_at", "actor_role"):
+        if item["event_type"] not in {"project_created", "quotation_submitted"}:
+            events.append(item)
+    quotes = fetch_all("SELECT q.created_at, u.name AS maker_name FROM quotation q JOIN users u ON u.user_id=q.maker_id WHERE q.work_id=%s", [project_id])
+    for quote in quotes:
+        events.append({"event_type": "quotation_submitted", "detail": "Quotation submitted by " + str(quote["maker_name"] or "a maker"), "created_at": quote["created_at"], "actor_role": "maker"})
+    for event in events:
+        if event["created_at"]:
+            event["created_at"] = event["created_at"].isoformat()
+    events.sort(key=lambda item: item["created_at"] or "")
+    return JsonResponse({"project": project[0]["title"], "events": events})
+
+
+@csrf_exempt
 @require_http_methods(["POST"])
 def quotation_action(request, quotation_id):
     """Buyer actions for an open quotation: request negotiation or reject it."""
@@ -348,6 +384,7 @@ def quotation_action(request, quotation_id):
                     return JsonResponse({"error": "This quotation can no longer be rejected."}, status=409)
                 next_status = "rejected"
             execute_query("UPDATE quotation SET status = %s WHERE quotation_id = %s", [next_status, quotation_id])
+            ProjectActivity.objects.create(work_id=work_id, actor_user_id=user_id, actor_role="buyer", event_type="quotation_" + next_status, detail=("Negotiation requested" if action == "negotiate" else "Quotation rejected"))
         return JsonResponse({"message": "Quotation updated.", "status": next_status})
     except Exception as e:
         print("Error in quotation_action:", e)
@@ -424,6 +461,7 @@ def accept_quotation(request, quotation_id):
                 "UPDATE quotation SET status = 'rejected' WHERE work_id = %s AND quotation_id != %s",
                 [work_id, quotation_id],
             )
+            ProjectActivity.objects.create(work_id=work_id, actor_user_id=user_id, actor_role="buyer", event_type="quotation_accepted", detail="Quotation accepted and order created")
         with connection.cursor() as cursor:
                 cursor.execute(
                         "SELECT name, email,phone FROM users WHERE user_id=%s",

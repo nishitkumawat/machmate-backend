@@ -5,6 +5,10 @@ from . import views
 urlpatterns = [
     path('company-details/', views.maker_company_details, name='maker_company_details'),
     path('projects/open/', views.maker_open_projects, name='maker_open_projects'),
+    path('saved-projects/', views.saved_projects, name='saved_projects'),
+    path('projects/<int:project_id>/save/', views.unsave_project, name='unsave_project'),
+    path('saved-searches/', views.saved_searches, name='saved_searches'),
+    path('saved-searches/<int:search_id>/', views.delete_saved_search, name='delete_saved_search'),
     path('projects/<int:project_id>/quotation/', views.create_quotation, name='create_quotation'),
     path('quotations/', views.maker_quotations, name='maker_quotations'),
     

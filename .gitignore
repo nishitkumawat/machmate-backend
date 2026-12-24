@@ -20,6 +20,7 @@ venv/
 # If you're using Django migrations
 */migrations/*
 !*/migrations/__init__.py
+!buyer/migrations/0001_saved_activity.py
 
 # VS Code #
 .vscode/
