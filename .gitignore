@@ -21,6 +21,8 @@ venv/
 */migrations/*
 !*/migrations/__init__.py
 !buyer/migrations/0001_saved_activity.py
+!userauth/migrations/0001_initial.py
+!userauth/migrations/0002_phoneotp.py
 !userauth/migrations/0003_account_deletion_otp.py
 
 # VS Code #
