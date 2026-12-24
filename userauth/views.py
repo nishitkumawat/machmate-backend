@@ -1,7 +1,9 @@
 import random
 import re
 import logging
-from django.db import connection
+from django.db import connection, transaction
+from django.db.models import Q
+from django.contrib.sessions.models import Session
 from django.contrib.auth.hashers import make_password, check_password
 import requests
 from rest_framework.decorators import api_view, permission_classes
@@ -700,6 +702,172 @@ def reset_password(request):
             return JsonResponse({"success": False, "message": str(e)}, status=500)
 
     return JsonResponse({"success": False, "message": "Invalid request method"}, status=405)
+
+@api_view(["POST"])
+def send_account_deletion_otp(request):
+    user_id = request.session.get("user_id")
+    password = str(request.data.get("password") or "")
+    if not user_id:
+        return Response({"error": "Please log in again before deleting your account."}, status=401)
+    if not password:
+        return Response({"error": "Enter your password to request the deletion code."}, status=400)
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT phone, password FROM users WHERE user_id=%s", [user_id])
+        account = cursor.fetchone()
+    if not account or not check_password(password, account[1] or ""):
+        return Response({"error": "Your password is incorrect."}, status=400)
+    phone = normalize_indian_phone(account[0])
+    if not phone:
+        return Response({"error": "A valid phone number is not available on this account. Update your profile first."}, status=400)
+
+    previous = PhoneOTP.objects.filter(phone=phone, purpose=PhoneOTP.PURPOSE_ACCOUNT_DELETION).first()
+    if previous and timezone.now() - previous.created_at < timedelta(seconds=45):
+        return Response({"error": "Please wait before requesting another code."}, status=429)
+    otp = f"{random.randint(0, 999999):06d}"
+    PhoneOTP.objects.update_or_create(
+        phone=phone,
+        purpose=PhoneOTP.PURPOSE_ACCOUNT_DELETION,
+        defaults={"otp": otp, "verified_at": None, "created_at": timezone.now()},
+    )
+    try:
+        send_whatsapp_otp(phone, otp)
+    except Exception:
+        PhoneOTP.objects.filter(phone=phone, purpose=PhoneOTP.PURPOSE_ACCOUNT_DELETION).delete()
+        logger.exception("Could not send account deletion OTP")
+        return Response({"error": "Could not send a WhatsApp verification code. Please try again."}, status=503)
+    return Response({"success": True, "message": "A deletion code was sent to the phone number on your account."})
+
+
+@api_view(["POST"])
+def delete_account(request):
+    user_id = request.session.get("user_id")
+    password = str(request.data.get("password") or "")
+    otp = str(request.data.get("otp") or "").strip()
+    if not user_id:
+        return Response({"error": "Please log in again before deleting your account."}, status=401)
+    if not password or not otp:
+        return Response({"error": "Your password and phone verification code are both required."}, status=400)
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT email, phone, password, razorpay_subscription_id FROM users WHERE user_id=%s", [user_id])
+        account = cursor.fetchone()
+    if not account:
+        request.session.flush()
+        return Response({"success": True, "message": "Account deleted."})
+    phone = normalize_indian_phone(account[1])
+    if not check_password(password, account[2] or ""):
+        return Response({"error": "Your password is incorrect."}, status=400)
+    if not phone:
+        return Response({"error": "A valid phone number is not available on this account."}, status=400)
+    try:
+        code = PhoneOTP.objects.get(phone=phone, purpose=PhoneOTP.PURPOSE_ACCOUNT_DELETION)
+    except PhoneOTP.DoesNotExist:
+        return Response({"error": "Request a new account deletion code first."}, status=400)
+    if timezone.now() - code.created_at > timedelta(minutes=5):
+        code.delete()
+        return Response({"error": "The deletion code expired. Request a new one."}, status=400)
+    if code.otp != otp:
+        code.delete()
+        return Response({"error": "The deletion code is incorrect. Request a new one."}, status=400)
+
+    subscription_id = account[3]
+    if subscription_id:
+        try:
+            from subscription.views import razorpay_client
+            remote = razorpay_client.subscription.fetch(subscription_id)
+            if remote.get("status") not in {"cancelled", "completed", "expired"}:
+                razorpay_client.subscription.cancel(subscription_id, {"cancel_at_cycle_end": 0})
+        except Exception:
+            logger.exception("Could not cancel Razorpay subscription before account deletion")
+            return Response({"error": "The recurring plan could not be cancelled. Your account was kept. Please try again or contact support."}, status=502)
+
+    try:
+        from buyer.models import ProjectActivity, SavedProject, SavedSearch
+        cloud_assets = set()
+        with transaction.atomic():
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT work_id FROM listed_work WHERE user_id=%s FOR UPDATE", [user_id])
+                project_ids = [row[0] for row in cursor.fetchall()]
+                cursor.execute("SELECT pdf_report, image_url FROM listed_work WHERE user_id=%s", [user_id])
+                cloud_assets.update((value, "raw" if "/raw/upload/" in value else "image") for row in cursor.fetchall() for value in row if isinstance(value, str) and "res.cloudinary.com" in value)
+                if project_ids:
+                    project_marks = ",".join(["%s"] * len(project_ids))
+                    cursor.execute(f"SELECT pdf_quotation FROM quotation WHERE maker_id=%s OR work_id IN ({project_marks})", [user_id, *project_ids])
+                    cloud_assets.update((row[0], "raw") for row in cursor.fetchall() if isinstance(row[0], str) and "res.cloudinary.com" in row[0])
+                    cursor.execute("SELECT pdf_report FROM completed_work WHERE user_id=%s OR maker_id=%s", [user_id, user_id])
+                    cloud_assets.update((row[0], "raw") for row in cursor.fetchall() if isinstance(row[0], str) and "res.cloudinary.com" in row[0])
+                    cursor.execute(
+                        f"SELECT quotation_id FROM quotation WHERE maker_id=%s OR work_id IN ({project_marks}) FOR UPDATE",
+                        [user_id, *project_ids],
+                    )
+                else:
+                    cursor.execute("SELECT pdf_quotation FROM quotation WHERE maker_id=%s", [user_id])
+                    cloud_assets.update((row[0], "raw") for row in cursor.fetchall() if isinstance(row[0], str) and "res.cloudinary.com" in row[0])
+                    cursor.execute("SELECT pdf_report FROM completed_work WHERE user_id=%s OR maker_id=%s", [user_id, user_id])
+                    cloud_assets.update((row[0], "raw") for row in cursor.fetchall() if isinstance(row[0], str) and "res.cloudinary.com" in row[0])
+                    cursor.execute("SELECT quotation_id FROM quotation WHERE maker_id=%s FOR UPDATE", [user_id])
+                quotation_ids = [row[0] for row in cursor.fetchall()]
+
+                if project_ids:
+                    marks = ",".join(["%s"] * len(project_ids))
+                    cursor.execute(f"DELETE FROM completed_work WHERE user_id=%s OR maker_id=%s OR quotation_id IN (SELECT quotation_id FROM quotation WHERE work_id IN ({marks}))", [user_id, user_id, *project_ids])
+                else:
+                    cursor.execute("DELETE FROM completed_work WHERE user_id=%s OR maker_id=%s", [user_id, user_id])
+                if quotation_ids:
+                    marks = ",".join(["%s"] * len(quotation_ids))
+                    cursor.execute(f"DELETE FROM completed_work WHERE quotation_id IN ({marks})", quotation_ids)
+                if project_ids:
+                    ProjectActivity.objects.filter(Q(actor_user_id=user_id) | Q(work_id__in=project_ids)).delete()
+                else:
+                    ProjectActivity.objects.filter(actor_user_id=user_id).delete()
+                SavedProject.objects.filter(user_id=user_id).delete()
+                SavedSearch.objects.filter(user_id=user_id).delete()
+                cursor.execute("DELETE FROM quotation WHERE maker_id=%s", [user_id])
+                if project_ids:
+                    marks = ",".join(["%s"] * len(project_ids))
+                    cursor.execute(f"DELETE FROM quotation WHERE work_id IN ({marks})", project_ids)
+                    cursor.execute(f"DELETE FROM listed_work WHERE work_id IN ({marks})", project_ids)
+                cursor.execute("DELETE FROM maker_company_details WHERE maker_id=%s", [user_id])
+                cursor.execute("DELETE FROM subscription_transactions WHERE user_id=%s", [user_id])
+                cursor.execute("DELETE FROM referral_rewards WHERE user_id=%s OR referrer_id=%s", [user_id, user_id])
+                cursor.execute("DELETE FROM whatsapp_queue WHERE phone=%s", [phone])
+                cursor.execute("DELETE FROM users WHERE user_id=%s", [user_id])
+            PhoneOTP.objects.filter(phone=phone).delete()
+            EmailOTP.objects.filter(email__iexact=account[0]).delete()
+    except Exception:
+        logger.exception("Could not remove MachMate account data for user %s", user_id)
+        return Response({"error": "Account data could not be fully removed. Nothing was deleted; please try again or contact support."}, status=500)
+
+    # Remove uploaded account files from Cloudinary after the relational data commits.
+    from urllib.parse import urlparse
+    from cloudinary.uploader import destroy
+    for asset_url, resource_type in cloud_assets:
+        try:
+            path = urlparse(asset_url).path
+            if "/upload/" not in path:
+                continue
+            public_path = path.split("/upload/", 1)[1]
+            parts = public_path.split("/")
+            if parts and re.fullmatch(r"v\d+", parts[0]):
+                parts = parts[1:]
+            public_id = "/".join(parts)
+            if resource_type == "image":
+                public_id = re.sub(r"\.[^./]+$", "", public_id)
+            if public_id:
+                destroy(public_id, resource_type=resource_type, invalidate=True)
+        except Exception:
+            logger.exception("Could not remove a Cloudinary asset for deleted user %s", user_id)
+
+    # Revoke this account's other active Django sessions as well.
+    for session in Session.objects.filter(expire_date__gt=timezone.now()).iterator(chunk_size=500):
+        try:
+            if str(session.get_decoded().get("user_id")) == str(user_id):
+                session.delete()
+        except Exception:
+            session.delete()
+    request.session.flush()
+    return Response({"success": True, "message": "Your MachMate account and associated records have been deleted."})
+
 
 def normalize_indian_phone(value):
     digits = re.sub(r"\D", "", str(value or ""))

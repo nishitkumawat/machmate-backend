@@ -10,6 +10,8 @@ urlpatterns = [
     path('profile/', views.get_user_profile, name='get_profile'),
     path('profile/update/', views.update_user_profile, name='update_profile'),
     path('profile/change-password/', views.change_password, name='change_password'),
+    path('account-deletion/send-otp/', views.send_account_deletion_otp, name='send_account_deletion_otp'),
+    path('account-deletion/', views.delete_account, name='delete_account'),
 
     path('send-email-otp/', views.send_email_otp, name='send_email_otp'),
     path('verify-email-otp/', views.verify_email_otp, name='verify_email_otp'),

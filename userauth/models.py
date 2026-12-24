@@ -33,9 +33,11 @@ class EmailOTP(models.Model):
 class PhoneOTP(models.Model):
     PURPOSE_SIGNUP = "signup"
     PURPOSE_PASSWORD_RESET = "password_reset"
+    PURPOSE_ACCOUNT_DELETION = "account_deletion"
     PURPOSE_CHOICES = [
         (PURPOSE_SIGNUP, "Signup"),
         (PURPOSE_PASSWORD_RESET, "Password reset"),
+        (PURPOSE_ACCOUNT_DELETION, "Account deletion"),
     ]
 
     phone = models.CharField(max_length=10)
